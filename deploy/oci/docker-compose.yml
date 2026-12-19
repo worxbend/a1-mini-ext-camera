@@ -36,8 +36,10 @@ services:
       A1CAM_OCI_BUCKET: "${A1CAM_OCI_BUCKET}"
       A1CAM_OCI_REGION: "${A1CAM_OCI_REGION}"
       A1CAM_OCI_KEY_PREFIX: "${A1CAM_OCI_KEY_PREFIX:-}"
+      A1CAM_SRT_PASSPHRASE: "${A1CAM_SRT_PASSPHRASE}"
       A1CAM_IDLE_GRACE_SEC: "${A1CAM_IDLE_GRACE_SEC:-60}"
       A1CAM_MEDIAMTX_RTSP_URL: "rtsp://mediamtx:8554"
+      A1CAM_MEDIAMTX_API_URL: "http://mediamtx:9997"
       A1CAM_PUBLIC_URL: "https://${A1CAM_DOMAIN}"
       A1CAM_LOG_LEVEL: "${A1CAM_LOG_LEVEL:-info}"
     volumes:
@@ -56,9 +58,11 @@ services:
     restart: unless-stopped
     ports:
       - "8189:8189/udp"
+      - "8189:8189/tcp"
       - "8890:8890/udp"
     environment:
       MTX_WEBRTCADDITIONALHOSTS: "${A1CAM_DOMAIN}"
+      MTX_PATHDEFAULTS_SRTPUBLISHPASSPHRASE: "${A1CAM_SRT_PASSPHRASE}"
     volumes:
       - ./mediamtx.yml:/mediamtx.yml:ro
       - a1cam_staging:/data/staging

@@ -55,4 +55,15 @@ func TestValidateRejectsMissingPrinterCredentials(t *testing.T) {
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected error when printer serial/access_code missing")
 	}
+
+	cfg.Printer.Serial = "0309DA000000001"
+	cfg.Printer.AccessCode = "12345678"
+	cfg.Printer.TLSSHA256 = "not-a-valid-sha256"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected error for invalid printer.tls_sha256")
+	}
+	cfg.Printer.TLSSHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid printer.tls_sha256, got %v", err)
+	}
 }

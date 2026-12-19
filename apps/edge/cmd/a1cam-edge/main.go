@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/worxbend/a1-mini-ext-camera/apps/edge/internal/config"
+	"github.com/worxbend/a1-mini-ext-camera/apps/edge/internal/systemd"
 	"github.com/worxbend/a1-mini-ext-camera/apps/edge/internal/telemetry"
 )
 
@@ -57,14 +58,31 @@ func main() {
 		"mem_total_mb", sample.MemTotalMB,
 	)
 
+	if err := systemd.Ready(); err != nil {
+		logger.Warn("systemd READY notification failed", "error", err)
+	}
+
+	var watchdogCh <-chan time.Time
+	if wdInterval := systemd.WatchdogInterval(); wdInterval > 0 {
+		wdTicker := time.NewTicker(wdInterval)
+		defer wdTicker.Stop()
+		watchdogCh = wdTicker.C
+		logger.Info("systemd watchdog enabled", "ping_interval", wdInterval.String())
+	}
+
 	ticker := time.NewTicker(time.Duration(cfg.Telemetry.IntervalSec) * time.Second)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
+			_ = systemd.Stopping()
 			logger.Info("shutting down a1cam-edge")
 			return
+		case <-watchdogCh:
+			if err := systemd.Watchdog(); err != nil {
+				logger.Warn("systemd WATCHDOG ping failed", "error", err)
+			}
 		case <-ticker.C:
 			m := telemetry.CollectLinux()
 			logger.Debug("telemetry sample",

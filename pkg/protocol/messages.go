@@ -119,12 +119,30 @@ func (p StreamProfile) Validate() error {
 }
 
 // CameraControls holds orientation and ISP tuning parameters for rpicam-vid / rpicam-still.
+// Raspberry Pi VideoCore ISP only supports 0 and 180 degree hardware rotation; 90 and 270
+// are applied at the WebUI viewport and via MP4 display-matrix metadata with zero transcoding.
 type CameraControls struct {
 	RotationDeg int     `json:"rotation_deg" yaml:"rotation_deg"` // 0, 90, 180, 270
 	HFlip       bool    `json:"hflip" yaml:"hflip"`
 	VFlip       bool    `json:"vflip" yaml:"vflip"`
 	EV          float64 `json:"ev" yaml:"ev"`   // exposure compensation, -2.0..+2.0
 	AWB         string  `json:"awb" yaml:"awb"` // auto, tungsten, fluorescent, indoor, daylight, cloudy
+}
+
+// HardwareRotationDeg returns the rotation value safe to pass to rpicam-vid/rpicam-still (0 or 180).
+func (c CameraControls) HardwareRotationDeg() int {
+	if c.RotationDeg == 180 {
+		return 180
+	}
+	return 0
+}
+
+// DisplayRotationDeg returns the client/container rotation for transpose angles (90 or 270, else 0).
+func (c CameraControls) DisplayRotationDeg() int {
+	if c.RotationDeg == 90 || c.RotationDeg == 270 {
+		return c.RotationDeg
+	}
+	return 0
 }
 
 // Validate checks supported rotation, EV, and AWB settings.
@@ -154,6 +172,28 @@ type StartStreamCommand struct {
 	PublishUser   string         `json:"publish_user"`   // short-lived identity
 	PublishToken  string         `json:"publish_token"`  // short-lived secret verified by MediaMTX hook
 	SRTPassphrase string         `json:"srt_passphrase"` // AES-128/256 passphrase (10..79 chars)
+}
+
+// FormatSRTStreamID formats the standard SRT streamid accepted by MediaMTX's authHTTPAddress parser.
+func (c StartStreamCommand) FormatSRTStreamID() (string, error) {
+	for _, field := range []struct {
+		name string
+		val  string
+	}{
+		{"stream_path", c.StreamPath},
+		{"publish_user", c.PublishUser},
+		{"publish_token", c.PublishToken},
+	} {
+		if field.val == "" {
+			return "", fmt.Errorf("missing %s", field.name)
+		}
+		for _, r := range field.val {
+			if r == ',' || r == '\r' || r == '\n' || r == ' ' {
+				return "", fmt.Errorf("invalid character in %s", field.name)
+			}
+		}
+	}
+	return fmt.Sprintf("#!::m=publish,r=%s,u=%s,s=%s", c.StreamPath, c.PublishUser, c.PublishToken), nil
 }
 
 // CaptureFrameCommand asks apps/edge to capture a single still JPEG if CSI is currently idle.
@@ -211,6 +251,61 @@ type PrinterState struct {
 	BedTargetC      float64   `json:"bed_target_c"`
 	PrintSpeedLevel int       `json:"print_speed_level,omitempty"`
 	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+// PrinterDelta represents a partial update emitted by Bambu Lab's local MQTT report topic.
+// Nil fields are omitted from the incoming message and must not overwrite cached state.
+type PrinterDelta struct {
+	GCodeState      *string  `json:"gcode_state,omitempty"`
+	SubtaskName     *string  `json:"subtask_name,omitempty"`
+	LayerNum        *int     `json:"layer_num,omitempty"`
+	TotalLayerNum   *int     `json:"total_layer_num,omitempty"`
+	ProgressPct     *int     `json:"mc_percent,omitempty"`
+	RemainingMin    *int     `json:"mc_remaining_time,omitempty"`
+	NozzleTempC     *float64 `json:"nozzle_temper,omitempty"`
+	NozzleTargetC   *float64 `json:"nozzle_target_temper,omitempty"`
+	BedTempC        *float64 `json:"bed_temper,omitempty"`
+	BedTargetC      *float64 `json:"bed_target_temper,omitempty"`
+	PrintSpeedLevel *int     `json:"spd_lvl,omitempty"`
+}
+
+// ApplyDelta merges present fields from a partial Bambu report into s without zeroing omitted fields.
+func (s *PrinterState) ApplyDelta(d PrinterDelta, at time.Time) {
+	s.Connected = true
+	if d.GCodeState != nil {
+		s.GCodeState = *d.GCodeState
+	}
+	if d.SubtaskName != nil {
+		s.SubtaskName = *d.SubtaskName
+	}
+	if d.LayerNum != nil {
+		s.LayerNum = *d.LayerNum
+	}
+	if d.TotalLayerNum != nil {
+		s.TotalLayerNum = *d.TotalLayerNum
+	}
+	if d.ProgressPct != nil {
+		s.ProgressPct = *d.ProgressPct
+	}
+	if d.RemainingMin != nil {
+		s.RemainingMin = *d.RemainingMin
+	}
+	if d.NozzleTempC != nil {
+		s.NozzleTempC = *d.NozzleTempC
+	}
+	if d.NozzleTargetC != nil {
+		s.NozzleTargetC = *d.NozzleTargetC
+	}
+	if d.BedTempC != nil {
+		s.BedTempC = *d.BedTempC
+	}
+	if d.BedTargetC != nil {
+		s.BedTargetC = *d.BedTargetC
+	}
+	if d.PrintSpeedLevel != nil {
+		s.PrintSpeedLevel = *d.PrintSpeedLevel
+	}
+	s.UpdatedAt = at.UTC()
 }
 
 // MediaMTXAuthRequest matches MediaMTX's authHTTPAddress JSON webhook payload.

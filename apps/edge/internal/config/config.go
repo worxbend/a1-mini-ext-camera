@@ -45,6 +45,7 @@ type PrinterConfig struct {
 	Port       int    `yaml:"port"`
 	Serial     string `yaml:"serial"`
 	AccessCode string `yaml:"access_code"`
+	TLSSHA256  string `yaml:"tls_sha256"` // optional 64-hex leaf cert SHA-256 pin
 }
 
 type TelemetryConfig struct {
@@ -136,6 +137,23 @@ func (c Config) Validate() error {
 		if c.Printer.Port <= 0 || c.Printer.Port > 65535 {
 			return fmt.Errorf("printer.port must be 1..65535, got %d", c.Printer.Port)
 		}
+		if pin := strings.TrimSpace(c.Printer.TLSSHA256); pin != "" {
+			if !isHexSHA256(pin) {
+				return fmt.Errorf("printer.tls_sha256 must be a 64-character hex SHA-256 fingerprint")
+			}
+		}
 	}
 	return nil
+}
+
+func isHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			return false
+		}
+	}
+	return true
 }

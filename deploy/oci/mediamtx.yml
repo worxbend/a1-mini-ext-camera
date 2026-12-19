@@ -1,5 +1,5 @@
 # MediaMTX configuration for a1-mini-ext-camera (OCI ARM64)
-# All publish/read credentials are dynamically validated via apps/backend's HTTP webhook.
+# All publish, playback, and internal API calls are validated by apps/backend's HTTP webhook.
 
 logLevel: info
 logDestinations: [stdout]
@@ -8,31 +8,34 @@ authMethod: http
 authHTTPAddress: http://backend:8080/internal/mediamtx/auth
 authHTTPExclude: []
 
-# Internal API disabled externally; keep RTSP private on Docker bridge for backend ffmpeg extraction.
-api: no
+# Internal-only Control API (private Docker bridge network only; used by apps/backend to toggle per-camera recording)
+api: yes
+apiAddress: :9997
 metrics: no
 pprof: no
 
+# Internal-only RTSP (private Docker bridge network only; used by apps/backend ffmpeg for active-stream snapshots)
 rtsp: yes
 rtspAddress: :8554
 rtspTransports: [tcp]
 
 rtmp: no
 
-# Encrypted SRT ingest from Pi Zero 2 W (expose 8890/udp in OCI VCN + host firewall)
+# AES-encrypted SRT ingest from Pi Zero 2 W (expose 8890/udp in OCI VCN + host firewall)
+# Passphrase injected via MTX_PATHDEFAULTS_SRTPUBLISHPASSPHRASE from .env
 srt: yes
 srtAddress: :8890
 
-# Primary sub-second browser playback via WebRTC/WHEP (expose 8189/udp in OCI VCN + host firewall)
+# Primary sub-second browser playback via WebRTC/WHEP (expose 8189/udp + 8189/tcp for ICE-TCP fallback)
 webrtc: yes
 webrtcAddress: :8889
 webrtcLocalUDPAddress: :8189
-webrtcLocalTCPAddress: ""
+webrtcLocalTCPAddress: :8189
 webrtcIPsFromInterfaces: no
 # Populated at runtime via MTX_WEBRTCADDITIONALHOSTS=${A1CAM_DOMAIN}
 webrtcAdditionalHosts: []
 
-# Fallback browser playback via Low-Latency HLS (proxied over HTTPS :443 by Caddy)
+# Universal fallback playback via Low-Latency HLS (proxied over HTTPS :443 by Caddy)
 hls: yes
 hlsAddress: :8888
 hlsVariant: lowLatency
@@ -41,7 +44,8 @@ hlsSegmentDuration: 1s
 hlsPartDuration: 200ms
 
 pathDefaults:
-  # Ephemeral local staging path; apps/backend uploads completed fMP4 segments to Oracle Object Storage and removes them.
+  # Ephemeral local staging path; apps/backend watches /data/staging/recordings, uploads completed fMP4 clips
+  # to Oracle Object Storage, and deletes staged files immediately (bluenviron/mediamtx is a scratch image).
   record: no
   recordPath: /data/staging/recordings/%path/%Y-%m-%d_%H-%M-%S-%f
   recordFormat: fmp4

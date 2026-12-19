@@ -21,14 +21,18 @@
 		reverse_proxy backend:8080
 	}
 
-	# MediaMTX WebRTC (WHEP) signaling
+	# MediaMTX WebRTC (WHEP) signaling — rewrite Location so Trickle ICE PATCH/DELETE stay under /whep/
 	handle_path /whep/* {
-		reverse_proxy mediamtx:8889
+		reverse_proxy mediamtx:8889 {
+			header_down Location ^/ /whep/
+		}
 	}
 
-	# MediaMTX LL-HLS fallback
+	# MediaMTX LL-HLS fallback — rewrite Location so path redirects stay under /hls/
 	handle_path /hls/* {
-		reverse_proxy mediamtx:8888
+		reverse_proxy mediamtx:8888 {
+			header_down Location ^/ /hls/
+		}
 	}
 
 	# SolidJS v2 static SPA

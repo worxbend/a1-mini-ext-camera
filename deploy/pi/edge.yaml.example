@@ -1,5 +1,5 @@
 # Configuration for a1cam-edge on Raspberry Pi Zero 2 W (64-bit Raspberry Pi OS Lite)
-# Copy to /etc/a1cam/edge.yaml with chmod 600 and chown a1cam:a1cam.
+# Copy to /etc/a1cam/edge.yaml with chmod 640 and chown root:a1cam.
 
 backend:
   url: https://cam.example.com
@@ -10,6 +10,7 @@ camera:
   # Supported presets: 1080p15 (default), 720p24, 480p15
   default_preset: 1080p15
   controls:
+    # 0 or 180 applied zero-cost in Pi VideoCore ISP; 90 or 270 applied in WebUI CSS & MP4 display metadata
     rotation_deg: 0
     hflip: false
     vflip: false
@@ -35,3 +36,5 @@ printer:
   port: 8883
   serial: "0309DA000000000"
   access_code: "00000000"
+  # Optional 64-hex SHA-256 fingerprint of the printer's self-signed TLS leaf certificate
+  tls_sha256: ""

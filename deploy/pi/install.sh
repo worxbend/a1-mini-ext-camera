@@ -46,6 +46,10 @@ echo "==> Installing binary to ${INSTALL_BIN}"
 install -m 0755 "${BINARY_SRC}" "${INSTALL_BIN}.new"
 mv -f "${INSTALL_BIN}.new" "${INSTALL_BIN}"
 
+echo "==> Installing systemd unit ${SERVICE_DST}"
+install -m 0644 "${SCRIPT_DIR}/a1cam-edge.service" "${SERVICE_DST}"
+systemctl daemon-reload
+
 echo "==> Preparing configuration directory ${CONFIG_DIR}"
 install -d -m 0750 -o root -g a1cam "${CONFIG_DIR}"
 if [[ ! -f "${CONFIG_FILE}" ]]; then
@@ -55,10 +59,6 @@ if [[ ! -f "${CONFIG_FILE}" ]]; then
   echo "  sudo a1cam-edge -config ${CONFIG_FILE} -check-config && sudo systemctl enable --now a1cam-edge"
   exit 0
 fi
-
-echo "==> Installing systemd unit ${SERVICE_DST}"
-install -m 0644 "${SCRIPT_DIR}/a1cam-edge.service" "${SERVICE_DST}"
-systemctl daemon-reload
 
 echo "==> Validating ${CONFIG_FILE}"
 "${INSTALL_BIN}" -config "${CONFIG_FILE}" -check-config

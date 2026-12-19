@@ -4,7 +4,7 @@ After=network-online.target time-sync.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
 User=a1cam
 Group=a1cam
 SupplementaryGroups=video render
@@ -12,14 +12,18 @@ ExecStart=/usr/local/bin/a1cam-edge -config /etc/a1cam/edge.yaml
 Restart=always
 RestartSec=3
 WatchdogSec=30
+KillMode=control-group
+TimeoutStopSec=10
 
-# Sandboxing while retaining CSI camera & thermal sysfs access
+# Sandboxing while retaining CSI camera, vcgencmd, & thermal sysfs access
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ReadOnlyPaths=/etc/a1cam
-MemoryMax=192M
+# Covers Go daemon + child rpicam-vid + ffmpeg inside the same cgroup on 512 MB Pi Zero 2 W
+MemoryHigh=256M
+MemoryMax=340M
 
 [Install]
 WantedBy=multi-user.target

@@ -46,6 +46,8 @@ type Config struct {
 	Storage         StorageConfig
 	IdleGrace       time.Duration
 	MediaMTXRTSPURL string
+	MediaMTXAPIURL  string
+	SRTPassphrase   string
 	PublicURL       string
 	LogLevel        string
 }
@@ -77,6 +79,8 @@ func Load() (Config, error) {
 		},
 		IdleGrace:       time.Duration(idleGraceSec) * time.Second,
 		MediaMTXRTSPURL: envOrDefault("A1CAM_MEDIAMTX_RTSP_URL", "rtsp://mediamtx:8554"),
+		MediaMTXAPIURL:  envOrDefault("A1CAM_MEDIAMTX_API_URL", "http://mediamtx:9997"),
+		SRTPassphrase:   strings.TrimSpace(os.Getenv("A1CAM_SRT_PASSPHRASE")),
 		PublicURL:       envOrDefault("A1CAM_PUBLIC_URL", "http://localhost:8080"),
 		LogLevel:        envOrDefault("A1CAM_LOG_LEVEL", "info"),
 	}
@@ -94,6 +98,9 @@ func (c Config) Validate() error {
 	}
 	if c.IdleGrace < 5*time.Second {
 		return fmt.Errorf("A1CAM_IDLE_GRACE_SEC must be >= 5s, got %s", c.IdleGrace)
+	}
+	if c.SRTPassphrase != "" && (len(c.SRTPassphrase) < 10 || len(c.SRTPassphrase) > 79) {
+		return fmt.Errorf("A1CAM_SRT_PASSPHRASE must be 10..79 characters when set (SRT spec), got %d", len(c.SRTPassphrase))
 	}
 	if err := c.Storage.Validate(); err != nil {
 		return err
