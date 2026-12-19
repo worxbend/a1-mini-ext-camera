@@ -1,0 +1,40 @@
+{$A1CAM_DOMAIN} {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+
+	# Control plane REST API, browser realtime WS, edge agent uplink, health check
+	handle /api/* {
+		reverse_proxy backend:8080
+	}
+	handle /ws/* {
+		reverse_proxy backend:8080
+	}
+	handle /agent/* {
+		reverse_proxy backend:8080
+	}
+	handle /healthz {
+		reverse_proxy backend:8080
+	}
+
+	# MediaMTX WebRTC (WHEP) signaling
+	handle_path /whep/* {
+		reverse_proxy mediamtx:8889
+	}
+
+	# MediaMTX LL-HLS fallback
+	handle_path /hls/* {
+		reverse_proxy mediamtx:8888
+	}
+
+	# SolidJS v2 static SPA
+	handle {
+		root * /srv/web
+		try_files {path} /index.html
+		file_server
+	}
+}

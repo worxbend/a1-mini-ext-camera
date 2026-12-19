@@ -1,0 +1,30 @@
+# Build artifacts
+dist/
+bin/
+*.exe
+*.out
+coverage.txt
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+deploy/oci/.env
+deploy/pi/edge.yaml
+
+# SQLite & local runtime data
+*.db
+*.db-shm
+*.db-wal
+data/
+
+# Node / WebUI
+apps/web/node_modules/
+apps/web/dist/
+apps/web/.vite/
+
+# OS & editors
+.DS_Store
+.idea/
+.vscode/
+*.swp

@@ -1,0 +1,25 @@
+[Unit]
+Description=A1 Mini External Camera Edge Agent (Pi Zero 2 W)
+After=network-online.target time-sync.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=a1cam
+Group=a1cam
+SupplementaryGroups=video render
+ExecStart=/usr/local/bin/a1cam-edge -config /etc/a1cam/edge.yaml
+Restart=always
+RestartSec=3
+WatchdogSec=30
+
+# Sandboxing while retaining CSI camera & thermal sysfs access
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/etc/a1cam
+MemoryMax=192M
+
+[Install]
+WantedBy=multi-user.target

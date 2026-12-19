@@ -1,0 +1,87 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"path"
+	"strings"
+	"time"
+)
+
+// ErrNotFound is returned when an object key does not exist in the MediaStore.
+var ErrNotFound = errors.New("storage: object not found")
+
+// MediaKind classifies durable objects stored under a camera prefix.
+type MediaKind string
+
+const (
+	MediaKindSnapshots  MediaKind = "snapshots"
+	MediaKindRecordings MediaKind = "recordings"
+	MediaKindTimelapses MediaKind = "timelapses"
+)
+
+// ObjectMeta describes a stored media object.
+type ObjectMeta struct {
+	Key          string
+	SizeBytes    int64
+	ContentType  string
+	LastModified time.Time
+}
+
+// ByteRange represents an inclusive HTTP byte range [Start, End].
+// When End < 0, the read continues through the last byte of the object.
+type ByteRange struct {
+	Start int64
+	End   int64
+}
+
+// ObjectStream carries object content and metadata returned by GetRange.
+type ObjectStream struct {
+	Body          io.ReadCloser
+	ContentLength int64
+	TotalSize     int64
+	ContentType   string
+	RangeStart    int64
+	RangeEnd      int64
+	Partial       bool
+}
+
+// MediaStore abstracts durable object storage (Oracle Object Storage in OCI, local disk in dev).
+type MediaStore interface {
+	Driver() string
+	Put(ctx context.Context, key string, r io.Reader, sizeBytes int64, contentType string) error
+	GetRange(ctx context.Context, key string, br *ByteRange) (*ObjectStream, error)
+	Head(ctx context.Context, key string) (ObjectMeta, error)
+	Delete(ctx context.Context, key string) error
+}
+
+// BuildObjectKey formats a canonical key:
+// [prefix/]cameras/<cameraSlug>/<kind>/<YYYY>/<MM>/<filename>
+func BuildObjectKey(prefix, cameraSlug string, kind MediaKind, ts time.Time, filename string) (string, error) {
+	slug := strings.Trim(strings.TrimSpace(cameraSlug), "/")
+	name := path.Base(strings.TrimSpace(filename))
+	if slug == "" || strings.Contains(slug, "..") || strings.Contains(slug, "/") {
+		return "", fmt.Errorf("invalid camera slug %q", cameraSlug)
+	}
+	if name == "" || name == "." || name == "/" {
+		return "", fmt.Errorf("invalid filename %q", filename)
+	}
+	utc := ts.UTC()
+	parts := []string{"cameras", slug, string(kind), fmt.Sprintf("%04d", utc.Year()), fmt.Sprintf("%02d", utc.Month()), name}
+	if p := strings.Trim(strings.TrimSpace(prefix), "/"); p != "" {
+		parts = append([]string{p}, parts...)
+	}
+	return path.Join(parts...), nil
+}
+
+// BuildBackupKey formats a daily SQLite backup key:
+// [prefix/]backups/sqlite/a1cam-<YYYY-MM-DD>.db.zst
+func BuildBackupKey(prefix string, ts time.Time) string {
+	name := fmt.Sprintf("a1cam-%s.db.zst", ts.UTC().Format("2006-01-02"))
+	if p := strings.Trim(strings.TrimSpace(prefix), "/"); p != "" {
+		return path.Join(p, "backups", "sqlite", name)
+	}
+	return path.Join("backups", "sqlite", name)
+}
