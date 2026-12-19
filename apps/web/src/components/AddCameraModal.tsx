@@ -1,0 +1,109 @@
+import { createSignal } from "solid-js";
+import { Show } from "@solidjs/web";
+import { api } from "../lib/api";
+import type { Camera } from "../types/protocol";
+
+export function AddCameraModal(props: { onClose: () => void; onCreated: (cam: Camera) => void }) {
+  const [name, setName] = createSignal("A1 Mini Bed");
+  const [slug, setSlug] = createSignal("a1-mini");
+  const [error, setError] = createSignal<string | null>(null);
+  const [busy, setBusy] = createSignal(false);
+  const [enrolled, setEnrolled] = createSignal<{ token: string; edge_yaml: string } | null>(null);
+
+  const handleSubmit = async (e: SubmitEvent) => {
+    e.preventDefault();
+    setError(null);
+    setBusy(true);
+    try {
+      const res = await api.createCamera(name(), slug());
+      props.onCreated(res.camera);
+      setEnrolled({ token: res.token, edge_yaml: res.edge_yaml });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to enroll camera");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
+      <div class="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl">
+        <div class="flex items-center justify-between">
+          <h2 class="text-sm font-semibold text-zinc-100">Enroll Pi Zero 2 W Camera</h2>
+          <button
+            type="button"
+            onClick={props.onClose}
+            class="rounded-lg border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
+          >
+            Close
+          </button>
+        </div>
+
+        <Show
+          when={enrolled()}
+          fallback={
+            <form class="mt-4 space-y-4" onSubmit={handleSubmit}>
+              <div>
+                <label class="block text-xs text-zinc-300">Camera Name</label>
+                <input
+                  type="text"
+                  required
+                  value={name()}
+                  onInput={(e) => setName(e.currentTarget.value)}
+                  class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100"
+                />
+              </div>
+              <div>
+                <label class="block text-xs text-zinc-300">Slug (lowercase, used for stream path & OCI prefix)</label>
+                <input
+                  type="text"
+                  required
+                  value={slug()}
+                  onInput={(e) => setSlug(e.currentTarget.value)}
+                  class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-sm text-zinc-100"
+                />
+              </div>
+              <Show when={error()}>
+                {(msg) => <p class="text-xs text-rose-300">{msg()}</p>}
+              </Show>
+              <button
+                type="submit"
+                disabled={busy()}
+                class="w-full rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
+              >
+                {busy() ? "Creating..." : "Create Camera & Generate Token"}
+              </button>
+            </form>
+          }
+        >
+          {(data) => (
+            <div class="mt-4 space-y-3 text-xs">
+              <p class="text-amber-300">
+                Save this one-time bearer token now — only its SHA-256 hash is stored on OCI.
+              </p>
+              <pre class="overflow-x-auto rounded-lg border border-zinc-700 bg-zinc-950 p-3 font-mono text-[11px] text-emerald-300">
+                {data().edge_yaml}
+              </pre>
+              <div class="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => navigator.clipboard.writeText(data().edge_yaml)}
+                  class="flex-1 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-2 font-medium text-zinc-100 hover:bg-zinc-700"
+                >
+                  Copy edge.yaml Snippet
+                </button>
+                <button
+                  type="button"
+                  onClick={props.onClose}
+                  class="rounded-lg bg-emerald-500 px-4 py-2 font-semibold text-zinc-950 hover:bg-emerald-400"
+                >
+                  Done
+                </button>
+              </div>
+            </div>
+          )}
+        </Show>
+      </div>
+    </div>
+  );
+}

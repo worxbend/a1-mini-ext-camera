@@ -19,7 +19,7 @@ jobs:
           go-version: "1.26.x"
           cache-dependency-path: |
             pkg/protocol/go.mod
-            apps/backend/go.mod
+            apps/backend/go.sum
             apps/edge/go.sum
       - name: Vet workspace
         run: go vet ./pkg/protocol/... ./apps/backend/... ./apps/edge/...

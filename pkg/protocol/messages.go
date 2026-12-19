@@ -21,6 +21,7 @@ const (
 	TypeRestartStream  MessageType = "restart_stream"
 	TypeUpdateControls MessageType = "update_controls"
 	TypeCaptureFrame   MessageType = "capture_frame"
+	TypeFrameResult    MessageType = "frame_result"
 	TypeError          MessageType = "error"
 )
 
@@ -163,6 +164,40 @@ func (c CameraControls) Validate() error {
 	return nil
 }
 
+// TimelapseConfig controls automatic print timelapse capture and assembly.
+type TimelapseConfig struct {
+	Enabled     bool   `json:"enabled"`
+	TriggerMode string `json:"trigger_mode"` // "layer", "interval", "both"
+	IntervalSec int    `json:"interval_sec"` // fallback/periodic interval in seconds (5..3600)
+	OutputFPS   int    `json:"output_fps"`   // output MP4 framerate (10..60)
+}
+
+// DefaultTimelapseConfig returns sensible defaults for Bambu A1 mini layer-driven timelapses.
+func DefaultTimelapseConfig() TimelapseConfig {
+	return TimelapseConfig{
+		Enabled:     true,
+		TriggerMode: "layer",
+		IntervalSec: 30,
+		OutputFPS:   24,
+	}
+}
+
+// Validate checks timelapse configuration bounds.
+func (c TimelapseConfig) Validate() error {
+	switch c.TriggerMode {
+	case "", "layer", "interval", "both":
+	default:
+		return fmt.Errorf("invalid trigger_mode %q", c.TriggerMode)
+	}
+	if c.IntervalSec < 5 || c.IntervalSec > 3600 {
+		return fmt.Errorf("invalid interval_sec %d (must be 5..3600)", c.IntervalSec)
+	}
+	if c.OutputFPS < 10 || c.OutputFPS > 60 {
+		return fmt.Errorf("invalid output_fps %d (must be 10..60)", c.OutputFPS)
+	}
+	return nil
+}
+
 // StartStreamCommand instructs apps/edge to start hardware H.264 capture and encrypted SRT push.
 type StartStreamCommand struct {
 	Profile       StreamProfile  `json:"profile"`
@@ -196,6 +231,12 @@ func (c StartStreamCommand) FormatSRTStreamID() (string, error) {
 	return fmt.Sprintf("#!::m=publish,r=%s,u=%s,s=%s", c.StreamPath, c.PublishUser, c.PublishToken), nil
 }
 
+// UpdateControlsCommand pushes updated profile/ISP settings to a connected edge agent.
+type UpdateControlsCommand struct {
+	Profile  StreamProfile  `json:"profile"`
+	Controls CameraControls `json:"controls"`
+}
+
 // CaptureFrameCommand asks apps/edge to capture a single still JPEG if CSI is currently idle.
 type CaptureFrameCommand struct {
 	Reason      string         `json:"reason"` // "snapshot" or "timelapse"
@@ -203,6 +244,18 @@ type CaptureFrameCommand struct {
 	LayerNum    int            `json:"layer_num,omitempty"`
 	Controls    CameraControls `json:"controls"`
 	UploadToken string         `json:"upload_token"`
+}
+
+// FrameResultPayload notifies the backend of a capture_frame outcome (e.g. busy_streaming or error).
+type FrameResultPayload struct {
+	Status string `json:"status"` // "uploaded", "busy_streaming", "error"
+	Detail string `json:"detail,omitempty"`
+}
+
+// ErrorPayload carries a structured error message over WSS.
+type ErrorPayload struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 // HelloPayload is sent by apps/edge immediately after establishing the WSS session.
@@ -319,4 +372,12 @@ type MediaMTXAuthRequest struct {
 	Protocol string `json:"protocol"` // rtsp, rtmp, hls, webrtc, srt
 	ID       string `json:"id"`
 	Query    string `json:"query"`
+}
+
+// BrowserEvent is fanned out over /ws/v1/events to authenticated WebUI clients.
+type BrowserEvent struct {
+	Type      string    `json:"type"` // camera_status, telemetry, printer_state, media_created, media_deleted, alert
+	CameraID  string    `json:"camera_id,omitempty"`
+	Timestamp time.Time `json:"ts"`
+	Payload   any       `json:"payload,omitempty"`
 }

@@ -1,22 +1,90 @@
 package telemetry
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/worxbend/a1-mini-ext-camera/pkg/protocol"
 )
 
-// CollectLinux reads host thermal, load, memory, and uptime metrics from /sys and /proc.
-// Missing files on non-Pi hosts degrade gracefully to zero values.
+// CollectLinux reads host thermal, vcgencmd throttling, Wi-Fi RSSI/SSID, load, memory, and uptime metrics.
+// Missing files or commands on non-Pi dev hosts degrade gracefully to zero values.
 func CollectLinux() protocol.PiTelemetry {
 	var t protocol.PiTelemetry
 	t.CPUTempC = readThermalZoneC("/sys/class/thermal/thermal_zone0/temp")
 	t.Load1m = readLoad1m("/proc/loadavg")
 	t.UptimeSec = readUptimeSec("/proc/uptime")
 	t.MemUsedMB, t.MemTotalMB = readMemInfoMB("/proc/meminfo")
+	t.ThrottledFlags, t.UnderVoltage, t.ThrottledNow = readVcgencmdThrottled()
+	t.WiFiRSSIdBm = readProcWirelessRSSI("/proc/net/wireless")
+	t.WiFiSSID = readWiFiSSID()
 	return t
+}
+
+// ParseThrottledOutput parses `vcgencmd get_throttled` output (e.g. "throttled=0x50005").
+func ParseThrottledOutput(out string) (flags uint32, underVoltage, throttledNow bool) {
+	s := strings.TrimSpace(out)
+	if _, after, ok := strings.Cut(s, "="); ok {
+		s = strings.TrimSpace(after)
+	}
+	s = strings.TrimPrefix(strings.ToLower(s), "0x")
+	v, err := strconv.ParseUint(s, 16, 32)
+	if err != nil {
+		return 0, false, false
+	}
+	flags = uint32(v)
+	underVoltage = (flags & 0x1) != 0
+	throttledNow = (flags & 0x4) != 0
+	return flags, underVoltage, throttledNow
+}
+
+// ParseProcWirelessRSSI extracts the dBm signal level from /proc/net/wireless content.
+func ParseProcWirelessRSSI(content string) int {
+	lines := strings.Split(content, "\n")
+	for _, line := range lines[min(2, len(lines)):] {
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		// Field 3 is signal level (e.g. "-58." on Raspberry Pi wlan0).
+		raw := strings.TrimSuffix(fields[3], ".")
+		if v, err := strconv.Atoi(raw); err == nil && v != 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func readVcgencmdThrottled() (uint32, bool, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "vcgencmd", "get_throttled").Output()
+	if err != nil {
+		return 0, false, false
+	}
+	return ParseThrottledOutput(string(out))
+}
+
+func readProcWirelessRSSI(path string) int {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	return ParseProcWirelessRSSI(string(b))
+}
+
+func readWiFiSSID() string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "iwgetid", "-r").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func readThermalZoneC(path string) float64 {

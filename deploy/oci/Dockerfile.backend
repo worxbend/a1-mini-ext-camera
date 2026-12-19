@@ -3,7 +3,7 @@ FROM golang:1.26-alpine AS builder
 WORKDIR /src
 COPY go.work ./
 COPY pkg/protocol/go.mod ./pkg/protocol/
-COPY apps/backend/go.mod ./apps/backend/
+COPY apps/backend/go.mod apps/backend/go.sum ./apps/backend/
 COPY apps/edge/go.mod apps/edge/go.sum ./apps/edge/
 
 COPY pkg/protocol ./pkg/protocol

@@ -11,6 +11,29 @@ export interface StreamProfile {
   keyframe_sec: number;
 }
 
+export interface CameraControls {
+  rotation_deg: number;
+  hflip: boolean;
+  vflip: boolean;
+  ev: number;
+  awb: string;
+}
+
+export interface TimelapseConfig {
+  enabled: boolean;
+  trigger_mode: "layer" | "interval" | "both";
+  interval_sec: number;
+  output_fps: number;
+}
+
+export interface HelloPayload {
+  edge_version: string;
+  hostname: string;
+  arch: string;
+  camera_model?: string;
+  printer_bound: boolean;
+}
+
 export interface PiTelemetry {
   cpu_temp_c: number;
   throttled_flags: number;
@@ -38,7 +61,89 @@ export interface PrinterState {
   nozzle_target_c: number;
   bed_temp_c: number;
   bed_target_c: number;
+  print_speed_level?: number;
   updated_at: string;
+}
+
+export interface CameraRuntime {
+  online: boolean;
+  stream_status: StreamStatus;
+  stream_error?: string;
+  recording: boolean;
+  viewer_count: number;
+  hello?: HelloPayload;
+  telemetry?: PiTelemetry;
+  printer?: PrinterState;
+  updated_at?: string;
+}
+
+export interface Camera {
+  id: string;
+  slug: string;
+  name: string;
+  mode: StreamMode;
+  profile: StreamProfile;
+  controls: CameraControls;
+  timelapse_config: TimelapseConfig;
+  last_seen_at?: string;
+  created_at: string;
+  stream_path: string;
+  runtime: CameraRuntime;
+}
+
+export interface WatchResponse {
+  viewer_id: string;
+  online: boolean;
+  stream_path: string;
+  playback_token: string;
+  whep_url: string;
+  hls_url: string;
+  runtime: CameraRuntime;
+}
+
+export interface MediaItem {
+  id: string;
+  camera_id: string;
+  kind: "snapshot" | "recording" | "timelapse";
+  title: string;
+  object_key: string;
+  thumb_key?: string;
+  content_type: string;
+  size_bytes: number;
+  duration_sec: number;
+  pinned: boolean;
+  meta_json?: string;
+  created_at: string;
+}
+
+export interface AlertChannel {
+  id: string;
+  kind: "telegram" | "discord" | "webhook";
+  name: string;
+  config_json: string;
+  enabled: boolean;
+  created_at: string;
+}
+
+export interface AlertEvent {
+  id: string;
+  camera_id?: string;
+  rule_key: string;
+  dedupe_key: string;
+  message: string;
+  created_at: string;
+}
+
+export interface BrowserEvent {
+  type: "camera_status" | "telemetry" | "printer_state" | "media_created" | "media_deleted" | "alert";
+  camera_id?: string;
+  ts: string;
+  payload?: unknown;
+}
+
+export interface AuthUser {
+  id: string;
+  username: string;
 }
 
 export interface BackendInfo {

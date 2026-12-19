@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"strconv"
@@ -32,24 +34,35 @@ type StorageConfig struct {
 	QuotaGB      int    // FIFO byte budget (default 18 GB to stay safely under 20 GB OCI Always Free)
 
 	// Oracle Object Storage settings (used when Driver == oci)
-	OCIAuthMode  OCIAuthMode
-	OCINamespace string
-	OCIBucket    string
-	OCIRegion    string
-	OCIKeyPrefix string
+	OCIAuthMode   OCIAuthMode
+	OCINamespace  string
+	OCIBucket     string
+	OCIRegion     string
+	OCIKeyPrefix  string
+	OCIConfigPath string // optional path when OCIAuthMode == api_key
+	OCIProfile    string // optional profile name (default DEFAULT)
 }
 
 // Config holds runtime settings for the OCI control-plane backend.
 type Config struct {
-	HTTPAddr        string
-	DataDir         string
-	Storage         StorageConfig
-	IdleGrace       time.Duration
-	MediaMTXRTSPURL string
-	MediaMTXAPIURL  string
-	SRTPassphrase   string
-	PublicURL       string
-	LogLevel        string
+	HTTPAddr          string
+	DataDir           string
+	Storage           StorageConfig
+	IdleGrace         time.Duration
+	OfflineGrace      time.Duration
+	MediaMTXRTSPURL   string
+	MediaMTXAPIURL    string
+	InternalMTXToken  string
+	SRTPassphrase     string
+	SRTPublicAddr     string
+	PublicURL         string
+	AdminUser         string
+	AdminPassword     string
+	SecureCookie      bool
+	BackupEnabled     bool
+	BackupKeepDays    int
+	FFmpegBin         string
+	LogLevel          string
 }
 
 // Load reads Config from environment variables with safe defaults.
@@ -62,27 +75,55 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	offlineGraceSec, err := envInt("A1CAM_OFFLINE_GRACE_SEC", 60)
+	if err != nil {
+		return Config{}, err
+	}
+	backupKeepDays, err := envInt("A1CAM_BACKUP_KEEP_DAYS", 14)
+	if err != nil {
+		return Config{}, err
+	}
+
+	publicURL := envOrDefault("A1CAM_PUBLIC_URL", "http://localhost:8080")
+	defaultSecureCookie := strings.HasPrefix(strings.ToLower(publicURL), "https://")
+	secureCookie := envBool("A1CAM_SECURE_COOKIE", defaultSecureCookie)
+
+	internalToken := strings.TrimSpace(os.Getenv("A1CAM_INTERNAL_MTX_TOKEN"))
+	if internalToken == "" {
+		internalToken = randomHex(24)
+	}
 
 	cfg := Config{
 		HTTPAddr: envOrDefault("A1CAM_HTTP_ADDR", ":8080"),
 		DataDir:  envOrDefault("A1CAM_DATA_DIR", "./data/db"),
 		Storage: StorageConfig{
-			Driver:       StorageDriver(strings.ToLower(envOrDefault("A1CAM_STORAGE_DRIVER", string(StorageDriverLocal)))),
-			LocalRootDir: envOrDefault("A1CAM_MEDIA_DIR", "./data/media"),
-			StagingDir:   envOrDefault("A1CAM_STAGING_DIR", "./data/staging"),
-			QuotaGB:      quotaGB,
-			OCIAuthMode:  OCIAuthMode(strings.ToLower(envOrDefault("A1CAM_OCI_AUTH_MODE", string(OCIAuthInstancePrincipal)))),
-			OCINamespace: strings.TrimSpace(os.Getenv("A1CAM_OCI_NAMESPACE")),
-			OCIBucket:    strings.TrimSpace(os.Getenv("A1CAM_OCI_BUCKET")),
-			OCIRegion:    strings.TrimSpace(os.Getenv("A1CAM_OCI_REGION")),
-			OCIKeyPrefix: strings.Trim(strings.TrimSpace(os.Getenv("A1CAM_OCI_KEY_PREFIX")), "/"),
+			Driver:        StorageDriver(strings.ToLower(envOrDefault("A1CAM_STORAGE_DRIVER", string(StorageDriverLocal)))),
+			LocalRootDir:  envOrDefault("A1CAM_MEDIA_DIR", "./data/media"),
+			StagingDir:    envOrDefault("A1CAM_STAGING_DIR", "./data/staging"),
+			QuotaGB:       quotaGB,
+			OCIAuthMode:   OCIAuthMode(strings.ToLower(envOrDefault("A1CAM_OCI_AUTH_MODE", string(OCIAuthInstancePrincipal)))),
+			OCINamespace:  strings.TrimSpace(os.Getenv("A1CAM_OCI_NAMESPACE")),
+			OCIBucket:     strings.TrimSpace(os.Getenv("A1CAM_OCI_BUCKET")),
+			OCIRegion:     strings.TrimSpace(os.Getenv("A1CAM_OCI_REGION")),
+			OCIKeyPrefix:  strings.Trim(strings.TrimSpace(os.Getenv("A1CAM_OCI_KEY_PREFIX")), "/"),
+			OCIConfigPath: strings.TrimSpace(os.Getenv("A1CAM_OCI_CONFIG_PATH")),
+			OCIProfile:    envOrDefault("A1CAM_OCI_PROFILE", "DEFAULT"),
 		},
-		IdleGrace:       time.Duration(idleGraceSec) * time.Second,
-		MediaMTXRTSPURL: envOrDefault("A1CAM_MEDIAMTX_RTSP_URL", "rtsp://mediamtx:8554"),
-		MediaMTXAPIURL:  envOrDefault("A1CAM_MEDIAMTX_API_URL", "http://mediamtx:9997"),
-		SRTPassphrase:   strings.TrimSpace(os.Getenv("A1CAM_SRT_PASSPHRASE")),
-		PublicURL:       envOrDefault("A1CAM_PUBLIC_URL", "http://localhost:8080"),
-		LogLevel:        envOrDefault("A1CAM_LOG_LEVEL", "info"),
+		IdleGrace:        time.Duration(idleGraceSec) * time.Second,
+		OfflineGrace:     time.Duration(offlineGraceSec) * time.Second,
+		MediaMTXRTSPURL:  envOrDefault("A1CAM_MEDIAMTX_RTSP_URL", "rtsp://mediamtx:8554"),
+		MediaMTXAPIURL:   envOrDefault("A1CAM_MEDIAMTX_API_URL", "http://mediamtx:9997"),
+		InternalMTXToken: internalToken,
+		SRTPassphrase:    strings.TrimSpace(os.Getenv("A1CAM_SRT_PASSPHRASE")),
+		SRTPublicAddr:    envOrDefault("A1CAM_SRT_PUBLIC_ADDR", "localhost:8890"),
+		PublicURL:        publicURL,
+		AdminUser:        envOrDefault("A1CAM_ADMIN_USER", "admin"),
+		AdminPassword:    os.Getenv("A1CAM_ADMIN_PASSWORD"),
+		SecureCookie:     secureCookie,
+		BackupEnabled:    envBool("A1CAM_BACKUP_ENABLED", false),
+		BackupKeepDays:   backupKeepDays,
+		FFmpegBin:        envOrDefault("A1CAM_FFMPEG_BIN", "ffmpeg"),
+		LogLevel:         envOrDefault("A1CAM_LOG_LEVEL", "info"),
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -156,4 +197,22 @@ func envInt(key string, fallback int) (int, error) {
 		return 0, fmt.Errorf("parse %s=%q: %w", key, v, err)
 	}
 	return n, nil
+}
+
+func envBool(key string, fallback bool) bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
+	switch v {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }

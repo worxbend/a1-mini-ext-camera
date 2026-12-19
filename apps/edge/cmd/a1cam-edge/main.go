@@ -11,6 +11,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/worxbend/a1-mini-ext-camera/apps/edge/internal/agent"
+	"github.com/worxbend/a1-mini-ext-camera/apps/edge/internal/bambu"
+	"github.com/worxbend/a1-mini-ext-camera/apps/edge/internal/camera"
 	"github.com/worxbend/a1-mini-ext-camera/apps/edge/internal/config"
 	"github.com/worxbend/a1-mini-ext-camera/apps/edge/internal/systemd"
 	"github.com/worxbend/a1-mini-ext-camera/apps/edge/internal/telemetry"
@@ -58,38 +61,42 @@ func main() {
 		"mem_total_mb", sample.MemTotalMB,
 	)
 
+	camSup := camera.NewSupervisor(
+		cfg.Camera.RpicamVidBin,
+		cfg.Camera.RpicamStill,
+		cfg.Camera.FFmpegBin,
+		logger,
+	)
+	edgeAgent := agent.New(version, cfg, camSup, logger)
+
+	if cfg.Printer.Enabled {
+		printerClient := bambu.NewClient(cfg.Printer, logger, edgeAgent.SendPrinterState)
+		go printerClient.Run(ctx)
+	}
+
 	if err := systemd.Ready(); err != nil {
 		logger.Warn("systemd READY notification failed", "error", err)
 	}
 
-	var watchdogCh <-chan time.Time
 	if wdInterval := systemd.WatchdogInterval(); wdInterval > 0 {
-		wdTicker := time.NewTicker(wdInterval)
-		defer wdTicker.Stop()
-		watchdogCh = wdTicker.C
+		go func() {
+			wdTicker := time.NewTicker(wdInterval)
+			defer wdTicker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-wdTicker.C:
+					if err := systemd.Watchdog(); err != nil {
+						logger.Warn("systemd WATCHDOG ping failed", "error", err)
+					}
+				}
+			}
+		}()
 		logger.Info("systemd watchdog enabled", "ping_interval", wdInterval.String())
 	}
 
-	ticker := time.NewTicker(time.Duration(cfg.Telemetry.IntervalSec) * time.Second)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			_ = systemd.Stopping()
-			logger.Info("shutting down a1cam-edge")
-			return
-		case <-watchdogCh:
-			if err := systemd.Watchdog(); err != nil {
-				logger.Warn("systemd WATCHDOG ping failed", "error", err)
-			}
-		case <-ticker.C:
-			m := telemetry.CollectLinux()
-			logger.Debug("telemetry sample",
-				"cpu_temp_c", m.CPUTempC,
-				"load_1m", m.Load1m,
-				"mem_used_mb", m.MemUsedMB,
-			)
-		}
-	}
+	edgeAgent.Run(ctx)
+	_ = systemd.Stopping()
+	logger.Info("a1cam-edge stopped cleanly")
 }
