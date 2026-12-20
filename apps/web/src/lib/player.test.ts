@@ -75,6 +75,7 @@ type RTCPconnectionStateLike = "new" | "connecting" | "connected" | "disconnecte
 function createVideoMock(): HTMLVideoElement {
   const video = document.createElement("video");
   video.play = vi.fn(() => Promise.resolve());
+  video.load = vi.fn();
   video.canPlayType = vi.fn((): CanPlayTypeResult => "");
   return video;
 }
@@ -588,6 +589,46 @@ describe("attachStreamPlayer", () => {
       transport: "error",
       detail: "LL-HLS playback error",
     });
+
+    handle.stop();
+    expect(video.getAttribute("src")).toBeNull();
+    expect(video.load).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears stale video.srcObject on WebRTC-to-LL-HLS fallback after ontrack", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response("v=0\r\n", {
+        status: 201,
+        headers: { Location: "/whep/cam_a1/session-ontrack" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const transports: PlaybackTransport[] = [];
+    const video = createVideoMock();
+    const handle = attachStreamPlayer(video, {
+      whepUrl: "/whep/cam_a1/whep",
+      hlsUrl: "/hls/cam_a1/index.m3u8?token=tok1",
+      token: "tok1",
+      onTransport: (t) => transports.push(t),
+    });
+
+    await vi.advanceTimersByTimeAsync(0);
+    const pc = FakeRTCPeerConnection.instances[0]!;
+
+    // Simulate WebRTC media track arrival attaching a MediaStream to video.srcObject
+    const fakeStream = { id: "webrtc-stream-1" } as unknown as MediaStream;
+    pc.ontrack?.({ streams: [fakeStream], track: {} as MediaStreamTrack });
+    expect(video.srcObject).toBe(fakeStream);
+
+    // WebRTC connection fails -> must clear video.srcObject before falling back to LL-HLS
+    pc.emitState("failed");
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(transports.at(-1)).toBe("ll-hls");
+    expect(video.srcObject).toBeNull();
+    expect(mockHlsInstances).toHaveLength(1);
+    expect(mockHlsInstances[0]!.attachMedia).toHaveBeenCalledWith(video);
 
     handle.stop();
   });

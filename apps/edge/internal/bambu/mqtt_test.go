@@ -67,17 +67,17 @@ func (m fakeMessage) Ack()              {}
 type fakeMQTTClient struct {
 	opts *mqtt.ClientOptions
 
-	mu                sync.Mutex
-	subscribedTopics  []string
-	handlers          map[string]mqtt.MessageHandler
-	publishCalls      int
-	connectCalls      int
-	disconnectCalls   int
-	lastDisconnectMs  uint
-	connectHook       func(call int, c *fakeMQTTClient) mqtt.Token
-	subscribeHook     func(call int, topic string, cb mqtt.MessageHandler) mqtt.Token
-	subscribeCallCnt  int
-	connected         atomic.Bool
+	mu               sync.Mutex
+	subscribedTopics []string
+	handlers         map[string]mqtt.MessageHandler
+	publishCalls     int
+	connectCalls     int
+	disconnectCalls  int
+	lastDisconnectMs uint
+	connectHook      func(call int, c *fakeMQTTClient) mqtt.Token
+	subscribeHook    func(call int, topic string, cb mqtt.MessageHandler) mqtt.Token
+	subscribeCallCnt int
+	connected        atomic.Bool
 }
 
 func newFakeMQTTClient(opts *mqtt.ClientOptions) *fakeMQTTClient {
@@ -826,5 +826,488 @@ func TestReadOnlyMQTTClientPreservesPreGCodeDeltasWithZeroPublishes(t *testing.T
 	}
 	if !st.Connected || st.SubtaskName != "readonly_plate.3mf" || st.LayerNum != 5 || st.TotalLayerNum != 50 || st.ProgressPct != 10 {
 		t.Fatalf("pre-gcode partial deltas lost in read-only Run flow: %+v", st)
+	}
+}
+
+func TestOverlappingReportConnectionLostAndSnapshotSerializedWithoutDeadlock(t *testing.T) {
+	t.Parallel()
+
+	t.Run("blocked HandleReportBytes callback finishes before handleConnectionLost emits", func(t *testing.T) {
+		t.Parallel()
+
+		var emittedMu sync.Mutex
+		var emitted []protocol.PrinterState
+
+		inReportCB := make(chan struct{})
+		releaseReportCB := make(chan struct{})
+		var client *Client
+
+		client = NewClient(config.PrinterConfig{Enabled: true, Serial: "0309DA000000001"}, slog.New(slog.NewTextHandler(io.Discard, nil)), func(st protocol.PrinterState) {
+			// Calling Snapshot() from inside onState must never deadlock (emitMu -> mu).
+			snap, ok := client.Snapshot()
+			if !ok || snap.Connected != st.Connected {
+				t.Errorf("Snapshot() inside onState = (ok=%v, connected=%v), want (true, %v)", ok, snap.Connected, st.Connected)
+			}
+			if st.Connected {
+				close(inReportCB)
+				<-releaseReportCB
+			}
+			emittedMu.Lock()
+			emitted = append(emitted, st)
+			emittedMu.Unlock()
+		})
+
+		t0 := time.Date(2026, time.December, 20, 11, 0, 0, 0, time.UTC)
+		reportDone := make(chan struct{})
+		go func() {
+			defer close(reportDone)
+			client.HandleReportBytes([]byte(`{"print":{"gcode_state":"RUNNING","subtask_name":"part.3mf","layer_num":1}}`), t0)
+		}()
+
+		select {
+		case <-inReportCB:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for HandleReportBytes callback")
+		}
+
+		// Launch handleConnectionLost concurrently while HandleReportBytes is blocked in onState.
+		lostDone := make(chan struct{})
+		go func() {
+			defer close(lostDone)
+			client.handleConnectionLost(errors.New("tcp eof"), t0.Add(50*time.Millisecond))
+		}()
+
+		// Snapshot() acquires only c.mu and MUST NOT block behind emitMu while onState is blocked.
+		snapDone := make(chan protocol.PrinterState, 1)
+		go func() {
+			snap, ok := client.Snapshot()
+			if !ok {
+				t.Error("expected Snapshot ok == true while HandleReportBytes callback is active")
+			}
+			snapDone <- snap
+		}()
+		select {
+		case snap := <-snapDone:
+			if !snap.Connected {
+				close(releaseReportCB)
+				t.Fatalf("expected Snapshot Connected=true before handleConnectionLost acquires emitMu, got %+v", snap)
+			}
+		case <-time.After(500 * time.Millisecond):
+			close(releaseReportCB)
+			t.Fatal("Snapshot() deadlocked or blocked behind emitMu")
+		}
+
+		// handleConnectionLost must still be waiting for emitMu until onState(Connected: true) finishes.
+		select {
+		case <-lostDone:
+			close(releaseReportCB)
+			t.Fatal("handleConnectionLost returned while HandleReportBytes callback was still active")
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		close(releaseReportCB)
+		<-reportDone
+		<-lostDone
+
+		emittedMu.Lock()
+		defer emittedMu.Unlock()
+		if len(emitted) != 2 {
+			t.Fatalf("emitted len = %d, want 2 (%+v)", len(emitted), emitted)
+		}
+		if !emitted[0].Connected || emitted[1].Connected {
+			t.Fatalf("out-of-order Connected delivery: got [%v, %v], want [true, false]", emitted[0].Connected, emitted[1].Connected)
+		}
+		snap, ok := client.Snapshot()
+		if !ok || snap.Connected {
+			t.Fatalf("expected final Snapshot Connected=false, got ok=%v snap=%+v", ok, snap)
+		}
+	})
+
+	t.Run("concurrent stress matches Snapshot without deadlock or races", func(t *testing.T) {
+		t.Parallel()
+
+		// Simulate an external lock (like agent.writeMu) taken inside onState while another
+		// goroutine calls Snapshot() under the same lock to prove acyclic lock ordering.
+		var agentWriteMu sync.Mutex
+		var client *Client
+		client = NewClient(config.PrinterConfig{Enabled: true, Serial: "0309DA000000001"}, slog.New(slog.NewTextHandler(io.Discard, nil)), func(st protocol.PrinterState) {
+			agentWriteMu.Lock()
+			snap, ok := client.Snapshot()
+			agentWriteMu.Unlock()
+			if !ok || snap.Connected != st.Connected {
+				t.Errorf("mismatched Snapshot during serialized onState: st.Connected=%v snap.Connected=%v ok=%v", st.Connected, snap.Connected, ok)
+			}
+		})
+
+		t0 := time.Date(2026, time.December, 20, 11, 5, 0, 0, time.UTC)
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			for i := range 100 {
+				client.HandleReportBytes([]byte(`{"print":{"gcode_state":"RUNNING","nozzle_temper":215.0}}`), t0.Add(time.Duration(i)*20*time.Millisecond))
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := range 40 {
+				client.handleConnectionLost(errors.New("drop"), t0.Add(time.Duration(i)*50*time.Millisecond))
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range 100 {
+				agentWriteMu.Lock()
+				_, _ = client.Snapshot()
+				agentWriteMu.Unlock()
+			}
+		}()
+		wg.Wait()
+	})
+}
+
+func TestRunRetriesAfterInitialConnectTokenErrorAndRejectsInvalidBrokerURL(t *testing.T) {
+	t.Parallel()
+
+	t.Run("retries Connect token errors and delivers read-only report", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := config.PrinterConfig{
+			Enabled:    true,
+			Host:       "192.168.1.50",
+			Port:       8883,
+			Serial:     "0309DA000000001",
+			AccessCode: "12345678",
+		}
+
+		var fake *fakeMQTTClient
+		stateCh := make(chan protocol.PrinterState, 4)
+
+		client := NewClient(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), func(st protocol.PrinterState) {
+			select {
+			case stateCh <- st:
+			default:
+			}
+		})
+		client.connectPollInterval = 10 * time.Millisecond
+		client.reconnectDelay = 15 * time.Millisecond
+		client.newMQTTClient = func(opts *mqtt.ClientOptions) mqtt.Client {
+			fake = newFakeMQTTClient(opts)
+			fake.connectHook = func(call int, f *fakeMQTTClient) mqtt.Token {
+				if call < 3 {
+					return newDoneToken(errors.New("connection refused"))
+				}
+				f.connected.Store(true)
+				if f.opts.OnConnect != nil {
+					go f.opts.OnConnect(f)
+				}
+				return newDoneToken(nil)
+			}
+			fake.subscribeHook = func(_ int, topic string, cb mqtt.MessageHandler) mqtt.Token {
+				go cb(fake, fakeMessage{
+					topic:   topic,
+					payload: []byte(`{"print":{"gcode_state":"RUNNING","subtask_name":"retry_ok.3mf","layer_num":4,"mc_percent":20}}`),
+				})
+				return newDoneToken(nil)
+			}
+			return fake
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			client.Run(ctx)
+		}()
+
+		var got protocol.PrinterState
+		select {
+		case got = <-stateCh:
+		case <-time.After(3 * time.Second):
+			cancel()
+			<-done
+			t.Fatal("timed out waiting for printer state after Connect() token error retries")
+		}
+
+		cancel()
+		<-done
+
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if fake.connectCalls < 3 {
+			t.Fatalf("expected >= 3 Connect() attempts after token errors, got %d", fake.connectCalls)
+		}
+		if fake.publishCalls != 0 {
+			t.Fatalf("read-only invariant violated: Publish called %d times", fake.publishCalls)
+		}
+		if len(fake.subscribedTopics) == 0 {
+			t.Fatal("expected subscription to device/<serial>/report after Connect retry succeeded")
+		}
+		for _, topic := range fake.subscribedTopics {
+			if topic != "device/0309DA000000001/report" {
+				t.Fatalf("unexpected subscribed topic %q, want device/0309DA000000001/report", topic)
+			}
+		}
+		if !got.Connected || got.GCodeState != "RUNNING" || got.SubtaskName != "retry_ok.3mf" || got.LayerNum != 4 || got.ProgressPct != 20 {
+			t.Fatalf("unexpected printer state delivered after retry: %+v", got)
+		}
+	})
+
+	t.Run("invalid broker URL with empty opts.Servers returns cleanly without dialing", func(t *testing.T) {
+		t.Parallel()
+
+		var factoryCalled atomic.Bool
+		client := NewClient(config.PrinterConfig{
+			Enabled:    true,
+			Host:       "bad\nhost",
+			Port:       8883,
+			Serial:     "0309DA000000001",
+			AccessCode: "12345678",
+		}, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+		client.newMQTTClient = func(opts *mqtt.ClientOptions) mqtt.Client {
+			factoryCalled.Store(true)
+			return newFakeMQTTClient(opts)
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			client.Run(context.Background())
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("Run() did not return cleanly for invalid broker URL")
+		}
+		if factoryCalled.Load() {
+			t.Fatal("expected newMQTTClient not to be called when opts.Servers is empty")
+		}
+	})
+}
+
+func TestTemperatureOnlyDeltaThrottleWindowExpiry(t *testing.T) {
+	t.Parallel()
+
+	var emitted []protocol.PrinterState
+	client := NewClient(config.PrinterConfig{Enabled: true, Serial: "0309DA000000001"}, slog.New(slog.NewTextHandler(io.Discard, nil)), func(st protocol.PrinterState) {
+		emitted = append(emitted, st)
+	})
+
+	t0 := time.Date(2026, time.December, 20, 12, 0, 0, 0, time.UTC)
+	if !client.HandleReportBytes([]byte(`{"print":{"gcode_state":"RUNNING","nozzle_temper":215.0,"bed_temper":60.0}}`), t0) {
+		t.Fatal("expected initial report to emit")
+	}
+	if client.HandleReportBytes([]byte(`{"print":{"nozzle_temper":215.5}}`), t0.Add(500*time.Millisecond)) {
+		t.Fatal("expected temperature-only delta at +500ms to be throttled")
+	}
+	if client.HandleReportBytes([]byte(`{"print":{"nozzle_temper":216.0}}`), t0.Add(999*time.Millisecond)) {
+		t.Fatal("expected temperature-only delta at +999ms to be throttled")
+	}
+	if !client.HandleReportBytes([]byte(`{"print":{"nozzle_temper":216.5,"bed_temper":60.5}}`), t0.Add(time.Second)) {
+		t.Fatal("expected temperature-only delta at +1000ms to emit after throttle window expiry")
+	}
+	if client.HandleReportBytes([]byte(`{"print":{"nozzle_temper":217.0}}`), t0.Add(1500*time.Millisecond)) {
+		t.Fatal("expected temperature-only delta 500ms after previous emission to be throttled")
+	}
+	if !client.HandleReportBytes([]byte(`{"print":{"nozzle_temper":217.5}}`), t0.Add(2100*time.Millisecond)) {
+		t.Fatal("expected temperature-only delta at +2100ms to emit")
+	}
+
+	if len(emitted) != 3 {
+		t.Fatalf("emitted count = %d, want 3 (%+v)", len(emitted), emitted)
+	}
+	if emitted[1].NozzleTempC != 216.5 || emitted[1].BedTempC != 60.5 {
+		t.Fatalf("emitted[1] temps = (%.1f, %.1f), want (216.5, 60.5)", emitted[1].NozzleTempC, emitted[1].BedTempC)
+	}
+	if emitted[2].NozzleTempC != 217.5 {
+		t.Fatalf("emitted[2] nozzle temp = %.1f, want 217.5", emitted[2].NozzleTempC)
+	}
+}
+
+func TestUpgradeGCodeFileFallbackToSubtaskNameWithinOneSecondPreservesProgress(t *testing.T) {
+	t.Parallel()
+
+	var emitted []protocol.PrinterState
+	client := NewClient(config.PrinterConfig{Enabled: true, Serial: "0309DA000000001"}, slog.New(slog.NewTextHandler(io.Discard, nil)), func(st protocol.PrinterState) {
+		emitted = append(emitted, st)
+	})
+
+	t0 := time.Date(2026, time.December, 20, 12, 30, 0, 0, time.UTC)
+	if !client.HandleReportBytes([]byte(`{"print":{"gcode_state":"RUNNING","gcode_file":"/data/Metadata/plate_1.gcode","layer_num":12,"total_layer_num":100,"mc_percent":18,"mc_remaining_time":35}}`), t0) {
+		t.Fatal("expected initial gcode_file report to emit")
+	}
+	if emitted[0].SubtaskName != "/data/Metadata/plate_1.gcode" || emitted[0].LayerNum != 12 || emitted[0].ProgressPct != 18 {
+		t.Fatalf("unexpected initial fallback state: %+v", emitted[0])
+	}
+
+	// Upgrading from gcode_file fallback to explicit subtask_name within 1s must emit immediately
+	// and preserve active LayerNum, TotalLayerNum, ProgressPct, and RemainingMin.
+	if !client.HandleReportBytes([]byte(`{"print":{"subtask_name":"benchy_v2.3mf"}}`), t0.Add(250*time.Millisecond)) {
+		t.Fatal("expected subtask_name upgrade within 1s to emit immediately")
+	}
+
+	if len(emitted) != 2 {
+		t.Fatalf("emitted count = %d, want 2", len(emitted))
+	}
+	got := emitted[1]
+	if got.SubtaskName != "benchy_v2.3mf" || got.LayerNum != 12 || got.TotalLayerNum != 100 || got.ProgressPct != 18 || got.RemainingMin != 35 {
+		t.Fatalf("subtask_name upgrade did not preserve progress counters: %+v", got)
+	}
+}
+
+func TestRunReturnsImmediatelyWhenDisabledWithoutCreatingClient(t *testing.T) {
+	t.Parallel()
+
+	var factoryCalled atomic.Bool
+	client := NewClient(config.PrinterConfig{
+		Enabled:    false,
+		Host:       "192.168.1.50",
+		Port:       8883,
+		Serial:     "0309DA000000001",
+		AccessCode: "12345678",
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	client.newMQTTClient = func(opts *mqtt.ClientOptions) mqtt.Client {
+		factoryCalled.Store(true)
+		return newFakeMQTTClient(opts)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		client.Run(context.Background())
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Run() blocked when cfg.Enabled == false")
+	}
+	if factoryCalled.Load() {
+		t.Fatal("expected newMQTTClient not to be called when cfg.Enabled == false")
+	}
+}
+
+func TestRunOnConnectionLostEmitsDisconnectedAndRecoversOnReconnect(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.PrinterConfig{
+		Enabled:    true,
+		Host:       "192.168.1.50",
+		Port:       8883,
+		Serial:     "0309DA000000001",
+		AccessCode: "12345678",
+	}
+
+	stateCh := make(chan protocol.PrinterState, 8)
+	fakeReady := make(chan *fakeMQTTClient, 1)
+
+	client := NewClient(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), func(st protocol.PrinterState) {
+		stateCh <- st
+	})
+	client.connectPollInterval = 10 * time.Millisecond
+	client.reconnectDelay = 15 * time.Millisecond
+	client.newMQTTClient = func(opts *mqtt.ClientOptions) mqtt.Client {
+		f := newFakeMQTTClient(opts)
+		f.subscribeHook = func(call int, topic string, cb mqtt.MessageHandler) mqtt.Token {
+			payload := `{"print":{"gcode_state":"RUNNING","subtask_name":"case.3mf","layer_num":10,"mc_percent":25}}`
+			if call >= 2 {
+				payload = `{"print":{"gcode_state":"RUNNING","subtask_name":"case.3mf","layer_num":11,"mc_percent":27}}`
+			}
+			go cb(f, fakeMessage{topic: topic, payload: []byte(payload)})
+			return newDoneToken(nil)
+		}
+		fakeReady <- f
+		return f
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		client.Run(ctx)
+	}()
+
+	var fake *fakeMQTTClient
+	select {
+	case fake = <-fakeReady:
+	case <-time.After(2 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("timed out waiting for fake MQTT client creation")
+	}
+
+	// 1. Wait for initial connected printer state.
+	var first protocol.PrinterState
+	select {
+	case first = <-stateCh:
+	case <-time.After(2 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("timed out waiting for initial Connected state")
+	}
+	if !first.Connected || first.SubtaskName != "case.3mf" || first.LayerNum != 10 {
+		cancel()
+		<-done
+		t.Fatalf("unexpected initial state: %+v", first)
+	}
+
+	// 2. Fire opts.OnConnectionLost during active Run() and verify Connected: false.
+	fake.opts.OnConnectionLost(fake, errors.New("broker connection reset"))
+	var lost protocol.PrinterState
+	select {
+	case lost = <-stateCh:
+	case <-time.After(2 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("timed out waiting for Connected=false after OnConnectionLost")
+	}
+	if lost.Connected || lost.GCodeState != "" || lost.SubtaskName != "" || lost.LayerNum != 0 {
+		cancel()
+		<-done
+		t.Fatalf("expected clean disconnected state after OnConnectionLost, got %+v", lost)
+	}
+	if snap, ok := client.Snapshot(); !ok || snap.Connected {
+		cancel()
+		<-done
+		t.Fatalf("expected Snapshot Connected=false after OnConnectionLost, got ok=%v snap=%+v", ok, snap)
+	}
+
+	// 3. Simulate Paho auto-reconnect calling OnConnect, re-subscribing and receiving fresh state.
+	go fake.opts.OnConnect(fake)
+	var recovered protocol.PrinterState
+	select {
+	case recovered = <-stateCh:
+	case <-time.After(2 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("timed out waiting for reconnect recovery state")
+	}
+	if !recovered.Connected || recovered.GCodeState != "RUNNING" || recovered.SubtaskName != "case.3mf" || recovered.LayerNum != 11 || recovered.ProgressPct != 27 {
+		cancel()
+		<-done
+		t.Fatalf("unexpected recovered state: %+v", recovered)
+	}
+	if snap, ok := client.Snapshot(); !ok || !snap.Connected || snap.LayerNum != 11 {
+		cancel()
+		<-done
+		t.Fatalf("unexpected Snapshot after recovery: ok=%v snap=%+v", ok, snap)
+	}
+
+	cancel()
+	<-done
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.publishCalls != 0 {
+		t.Fatalf("read-only invariant violated: Publish called %d times", fake.publishCalls)
+	}
+	if len(fake.subscribedTopics) < 2 {
+		t.Fatalf("expected re-subscription on reconnect, got topics=%v", fake.subscribedTopics)
+	}
+	for _, topic := range fake.subscribedTopics {
+		if topic != "device/0309DA000000001/report" {
+			t.Fatalf("unexpected subscribed topic %q, want device/0309DA000000001/report", topic)
+		}
 	}
 }

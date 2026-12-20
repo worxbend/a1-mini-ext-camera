@@ -712,7 +712,13 @@ func (e *Engine) SendTest(ctx context.Context, channelID string) error {
 		Message:   "A1 Mini External Camera: test alert delivery succeeded.",
 		CreatedAt: time.Now().UTC(),
 	}
-	return e.deliver(ctx, ch, ev)
+	timeout := e.deliveryTimeout
+	if timeout <= 0 {
+		timeout = defaultDeliveryTimeout
+	}
+	dCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return e.deliver(dCtx, ch, ev)
 }
 
 func (e *Engine) deliver(ctx context.Context, ch store.AlertChannel, ev store.AlertEvent) error {

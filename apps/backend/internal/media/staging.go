@@ -18,11 +18,10 @@ import (
 	"github.com/worxbend/a1-mini-ext-camera/pkg/protocol"
 )
 
-// RunStagingWatcher sweeps stale crash temp files on startup, reconciles orphaned timelapses
-// on startup and periodically, and uploads completed MediaMTX fMP4 segments in <stagingDir>/recordings
+// RunStagingWatcher reconciles orphaned timelapses on startup and periodically,
+// and uploads completed MediaMTX fMP4 segments in <stagingDir>/recordings
 // to MediaStore, deleting staged files immediately.
 func (m *Manager) RunStagingWatcher(ctx context.Context) {
-	m.sweepStagingTmp()
 	m.reconcileOrphanedTimelapses(ctx, m.workCtx)
 	m.scanStagingRecordings(ctx, m.workCtx)
 
@@ -43,7 +42,9 @@ func (m *Manager) RunStagingWatcher(ctx context.Context) {
 	}
 }
 
-func (m *Manager) sweepStagingTmp() {
+// SweepStagingTmp removes leftover crash temporary files from <stagingDir>/tmp.
+// Call synchronously at startup before launching background goroutines or serving HTTP requests.
+func (m *Manager) SweepStagingTmp() {
 	tmpRoot := filepath.Join(m.stagingDir, "tmp")
 	entries, err := os.ReadDir(tmpRoot)
 	if err != nil {

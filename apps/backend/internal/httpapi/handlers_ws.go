@@ -18,10 +18,11 @@ import (
 )
 
 const (
-	edgeLastSeenThrottle = 30 * time.Second
-	edgeLastSeenTimeout  = 2 * time.Second
-	edgeWSReadLimitBytes = 128 << 10
-	maxFrameUploadBytes  = 15 << 20
+	edgeLastSeenThrottle        = 30 * time.Second
+	edgeLastSeenTimeout         = 2 * time.Second
+	browserSessionVerifyTimeout = 2 * time.Second
+	edgeWSReadLimitBytes        = 128 << 10
+	maxFrameUploadBytes         = 15 << 20
 )
 
 type wsEdgeSender struct {
@@ -213,8 +214,18 @@ func (s *Server) handleBrowserWS(w http.ResponseWriter, r *http.Request) {
 	readCtx := conn.CloseRead(r.Context())
 
 	// Subscribe BEFORE sending initial camera_status snapshots so no live transitions are missed.
-	eventsCh, unsub := s.deps.Hub.SubscribeBrowser(currentUser(r).ID, currentSessionHash(r))
+	user := currentUser(r)
+	sessHash := currentSessionHash(r)
+	eventsCh, unsub := s.deps.Hub.SubscribeBrowser(user.ID, sessHash)
 	defer unsub()
+
+	// Re-verify session after SubscribeBrowser to close any race with concurrent logout or password change.
+	verifyCtx, verifyCancel := context.WithTimeout(readCtx, browserSessionVerifyTimeout)
+	verifiedUser, verifyErr := s.deps.Store.GetSessionUser(verifyCtx, sessHash)
+	verifyCancel()
+	if verifyErr != nil || verifiedUser.ID != user.ID {
+		return
+	}
 
 	if cams, err := s.deps.Store.ListCameras(readCtx); err == nil {
 		for _, c := range cams {

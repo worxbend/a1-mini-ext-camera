@@ -139,10 +139,14 @@ func (m *TokenManager) ConsumeUploadToken(token string) (ScopedToken, bool) {
 		return ScopedToken{}, false
 	}
 	st := elem.Value.(*tokenEntry).token
-	m.removeLocked(elem)
-	if st.Action != "upload" || time.Now().After(st.ExpiresAt) {
+	if time.Now().After(st.ExpiresAt) {
+		m.removeLocked(elem)
 		return ScopedToken{}, false
 	}
+	if st.Action != "upload" {
+		return ScopedToken{}, false
+	}
+	m.removeLocked(elem)
 	return st, true
 }
 

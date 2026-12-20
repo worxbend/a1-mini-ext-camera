@@ -55,8 +55,9 @@ type Supervisor struct {
 
 	// opMu serializes CSI hardware operations (StartStream, StopStream, CaptureStill)
 	// so rpicam-vid and rpicam-still never overlap.
-	opMu        sync.Mutex
-	opHoldStart atomic.Pointer[time.Time]
+	opMu          sync.Mutex
+	opHoldStart   atomic.Pointer[time.Time]
+	teardownStart atomic.Pointer[time.Time]
 
 	// mu protects short-lived state reads/writes only so IsStreaming/ActiveCommand never stall.
 	mu           sync.Mutex
@@ -225,17 +226,22 @@ func (s *Supervisor) StopStream() {
 	s.stopStreamLocked(true)
 }
 
-// CheckLiveness verifies that CSI hardware operations (opMu) have not been held
-// continuously past stillTimeout + 5s. It never blocks on opMu.
+// CheckLiveness verifies that CSI hardware operations (opMu) and active pipeline
+// teardowns have not stalled past their safety limits. It never blocks on opMu.
 func (s *Supervisor) CheckLiveness() error {
-	start := s.opHoldStart.Load()
-	if start == nil {
-		return nil
+	if start := s.opHoldStart.Load(); start != nil {
+		maxHold := s.stillTimeoutDuration() + livenessOpMuSlack
+		held := s.nowTime().Sub(*start)
+		if held > maxHold {
+			return fmt.Errorf("camera supervisor opMu held for %s (limit %s)", held.Round(time.Millisecond), maxHold)
+		}
 	}
-	maxHold := s.stillTimeoutDuration() + livenessOpMuSlack
-	held := s.nowTime().Sub(*start)
-	if held > maxHold {
-		return fmt.Errorf("camera supervisor opMu held for %s (limit %s)", held.Round(time.Millisecond), maxHold)
+	if start := s.teardownStart.Load(); start != nil {
+		maxTeardown := s.graceDuration() + defaultWaitDelay + livenessOpMuSlack
+		elapsed := s.nowTime().Sub(*start)
+		if elapsed > maxTeardown {
+			return fmt.Errorf("camera supervisor pipeline teardown stalled for %s (limit %s)", elapsed.Round(time.Millisecond), maxTeardown)
+		}
 	}
 	return nil
 }
@@ -272,7 +278,16 @@ func (s *Supervisor) liveConfirmDuration() time.Duration {
 	return defaultLiveConfirmDelay
 }
 
-func (s *Supervisor) clearStreamState(done chan struct{}) {
+func (s *Supervisor) markStreamStopped(done chan struct{}) {
+	s.mu.Lock()
+	if s.streamDone == done {
+		s.streaming = false
+		s.activeCmd = nil
+	}
+	s.mu.Unlock()
+}
+
+func (s *Supervisor) finishStream(done chan struct{}) {
 	s.mu.Lock()
 	if s.streamDone == done {
 		s.streaming = false
@@ -282,6 +297,13 @@ func (s *Supervisor) clearStreamState(done chan struct{}) {
 		s.suppressIdle = nil
 	}
 	s.mu.Unlock()
+}
+
+func (s *Supervisor) terminatePipelineProcs(procs ...*managedProc) {
+	now := s.nowTime()
+	s.teardownStart.Store(&now)
+	defer s.teardownStart.Store(nil)
+	terminateProcs(s.graceDuration(), procs...)
 }
 
 func (s *Supervisor) stopStreamLocked(emitIdle bool) {
@@ -368,7 +390,7 @@ func (s *Supervisor) CaptureStill(ctx context.Context, controls protocol.CameraC
 func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc, done chan struct{}, suppressIdle *atomic.Bool, cmd protocol.StartStreamCommand, srtURL string, onState func(protocol.StreamStatus, string)) {
 	defer func() {
 		cancel()
-		s.clearStreamState(done)
+		s.finishStream(done)
 		close(done)
 	}()
 
@@ -379,7 +401,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 	}
 
 	if ctx.Err() != nil {
-		s.clearStreamState(done)
+		s.markStreamStopped(done)
 		emitIdle()
 		return
 	}
@@ -389,14 +411,14 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 	}
 
 	if ctx.Err() != nil {
-		s.clearStreamState(done)
+		s.markStreamStopped(done)
 		emitIdle()
 		return
 	}
 
 	pr, pw, err := os.Pipe()
 	if err != nil {
-		s.clearStreamState(done)
+		s.markStreamStopped(done)
 		if onState != nil {
 			onState(protocol.StreamStatusError, err.Error())
 		}
@@ -429,7 +451,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 	if ctx.Err() != nil {
 		_ = pr.Close()
 		_ = pw.Close()
-		s.clearStreamState(done)
+		s.markStreamStopped(done)
 		emitIdle()
 		return
 	}
@@ -440,7 +462,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 		_ = pw.Close()
 		detail := redactSRTSecrets(fmt.Sprintf("start ffmpeg: %v", err), cmd)
 		s.logger.Warn("stream pipeline failed to start ffmpeg", "detail", detail)
-		s.clearStreamState(done)
+		s.markStreamStopped(done)
 		if onState != nil {
 			onState(protocol.StreamStatusError, detail)
 		}
@@ -450,8 +472,8 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 
 	if ctx.Err() != nil {
 		_ = pw.Close()
-		terminateProcs(s.graceDuration(), ffProc)
-		s.clearStreamState(done)
+		s.terminatePipelineProcs(ffProc)
+		s.markStreamStopped(done)
 		emitIdle()
 		return
 	}
@@ -459,10 +481,10 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 	vidProc, err := startManagedProc(vid)
 	if err != nil {
 		_ = pw.Close()
-		terminateProcs(s.graceDuration(), ffProc)
+		s.terminatePipelineProcs(ffProc)
 		detail := redactSRTSecrets(fmt.Sprintf("start rpicam-vid: %v", err), cmd)
 		s.logger.Warn("stream pipeline failed to start rpicam-vid", "detail", detail)
-		s.clearStreamState(done)
+		s.markStreamStopped(done)
 		if onState != nil {
 			onState(protocol.StreamStatusError, detail)
 		}
@@ -473,14 +495,14 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 	var teardownOnce sync.Once
 	teardown := func() {
 		teardownOnce.Do(func() {
-			terminateProcs(s.graceDuration(), vidProc, ffProc)
+			s.terminatePipelineProcs(vidProc, ffProc)
 		})
 	}
 	defer teardown()
 
 	if ctx.Err() != nil {
 		teardown()
-		s.clearStreamState(done)
+		s.markStreamStopped(done)
 		emitIdle()
 		return
 	}
@@ -494,7 +516,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 	case <-ctx.Done():
 		confirmTimer.Stop()
 		teardown()
-		s.clearStreamState(done)
+		s.markStreamStopped(done)
 		emitIdle()
 		return
 	case <-ffProc.done:
@@ -517,7 +539,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 	}
 
 	if exitedEarly {
-		s.clearStreamState(done)
+		s.markStreamStopped(done)
 		if ctx.Err() != nil {
 			emitIdle()
 			return
@@ -533,7 +555,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 
 	if ctx.Err() != nil {
 		teardown()
-		s.clearStreamState(done)
+		s.markStreamStopped(done)
 		emitIdle()
 		return
 	}
@@ -545,7 +567,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 	select {
 	case <-ctx.Done():
 		teardown()
-		s.clearStreamState(done)
+		s.markStreamStopped(done)
 		emitIdle()
 		return
 	case <-ffProc.done:
@@ -562,7 +584,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 		}
 	}
 
-	s.clearStreamState(done)
+	s.markStreamStopped(done)
 	if ctx.Err() != nil {
 		emitIdle()
 		return

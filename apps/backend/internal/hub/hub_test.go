@@ -1294,3 +1294,269 @@ func TestHubMQTTReconnectDeltaPrintTracking(t *testing.T) {
 		}
 	}
 }
+
+func TestHubRecordingSurvivesTransientEdgeDisconnect(t *testing.T) {
+	t.Parallel()
+
+	tm := auth.NewTokenManager("internal")
+	h := New(tm, "cam.example.com:8890", "", 50*time.Millisecond, 50*time.Millisecond, newTestLogger())
+	defer h.Close()
+
+	cam := testCamera("cam-rec-persist", protocol.StreamModeOnDemand)
+	edge1 := &fakeEdgeSender{}
+	sess1 := h.RegisterEdge(cam, edge1)
+
+	h.SetRecording(cam.ID, true)
+	if types := edge1.types(); len(types) != 1 || types[0] != protocol.TypeStartStream {
+		t.Fatalf("expected initial start_stream for recording, got %v", types)
+	}
+
+	// Transient edge disconnect must preserve Runtime().Recording == true.
+	h.UnregisterEdge(cam, sess1)
+	if rt := h.Runtime(cam.ID); !rt.Recording || rt.Online {
+		t.Fatalf("expected Recording=true, Online=false after disconnect, got %+v", rt)
+	}
+
+	// Reconnecting edge immediately wakes stream due to preserved recording demand.
+	edge2 := &fakeEdgeSender{}
+	h.RegisterEdge(cam, edge2)
+	if rt := h.Runtime(cam.ID); !rt.Recording || !rt.Online {
+		t.Fatalf("expected Recording=true, Online=true after reconnect, got %+v", rt)
+	}
+	if types := edge2.types(); len(types) != 1 || types[0] != protocol.TypeStartStream {
+		t.Fatalf("expected start_stream on RegisterEdge with active recording, got %v", types)
+	}
+
+	// Explicit SetRecording(false) clears recording and stops stream after idle grace.
+	h.SetRecording(cam.ID, false)
+	if rt := h.Runtime(cam.ID); rt.Recording {
+		t.Fatalf("expected Recording=false after SetRecording(false), got %+v", rt)
+	}
+	waitUntil(t, 500*time.Millisecond, func() bool {
+		types := edge2.types()
+		return len(types) == 2 && types[1] == protocol.TypeStopStream
+	}, "expected stop_stream after SetRecording(false) and idle grace")
+}
+
+func TestHubUndemandedStartStreamAndLiveSchedulesIdleStop(t *testing.T) {
+	t.Parallel()
+
+	tm := auth.NewTokenManager("internal")
+	h := New(tm, "cam.example.com:8890", "", 35*time.Millisecond, time.Second, newTestLogger())
+	defer h.Close()
+
+	cam := testCamera("cam-undemanded", protocol.StreamModeOnDemand)
+	edge := &fakeEdgeSender{}
+	sessID := h.RegisterEdge(cam, edge)
+
+	// 1. Calling StartStream on an undemanded on_demand camera schedules idle stop.
+	if err := h.StartStream(cam); err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+	if types := edge.types(); len(types) != 1 || types[0] != protocol.TypeStartStream {
+		t.Fatalf("expected [start_stream], got %v", types)
+	}
+	waitUntil(t, 500*time.Millisecond, func() bool {
+		types := edge.types()
+		return len(types) == 2 && types[1] == protocol.TypeStopStream
+	}, "expected stop_stream after idleGrace for undemanded StartStream")
+
+	// Edge reports Idle after stop_stream, then unsolicited StreamStatusLive while undemanded -> also schedules idle stop.
+	idleEnv, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{Status: protocol.StreamStatusIdle})
+	h.HandleEdgeEnvelope(cam.ID, sessID, idleEnv)
+	liveEnv, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{Status: protocol.StreamStatusLive})
+	h.HandleEdgeEnvelope(cam.ID, sessID, liveEnv)
+
+	waitUntil(t, 500*time.Millisecond, func() bool {
+		types := edge.types()
+		return len(types) == 3 && types[2] == protocol.TypeStopStream
+	}, "expected stop_stream after idleGrace for undemanded StreamStatusLive")
+}
+
+func TestHubStreamErrorHygieneOnNonErrorStatesAndIdleRollback(t *testing.T) {
+	t.Parallel()
+
+	tm := auth.NewTokenManager("internal")
+	h := New(tm, "cam.example.com:8890", "", time.Second, time.Second, newTestLogger())
+	defer h.Close()
+
+	cam := testCamera("cam-err-hygiene", protocol.StreamModeOnDemand)
+	edge := &fakeEdgeSender{}
+	sessID := h.RegisterEdge(cam, edge)
+
+	// 1. Undemanded token_refresh leaves status Idle and Runtime().StreamError == "".
+	refreshEnv, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{
+		Status: protocol.StreamStatusIdle,
+		Detail: "token_refresh",
+	})
+	h.HandleEdgeEnvelope(cam.ID, sessID, refreshEnv)
+	if rt := h.Runtime(cam.ID); rt.Stream != protocol.StreamStatusIdle || rt.StreamError != "" {
+		t.Fatalf("undemanded token_refresh leaked StreamError: %+v", rt)
+	}
+
+	// 2. Non-error state with detail clears previous error detail.
+	errEnv, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{
+		Status: protocol.StreamStatusError,
+		Detail: "pipeline crashed",
+	})
+	h.HandleEdgeEnvelope(cam.ID, sessID, errEnv)
+	if rt := h.Runtime(cam.ID); rt.Stream != protocol.StreamStatusError || rt.StreamError != "pipeline crashed" {
+		t.Fatalf("expected StreamError populated for Error state, got %+v", rt)
+	}
+	liveEnv, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{
+		Status: protocol.StreamStatusLive,
+		Detail: "non-error detail",
+	})
+	h.HandleEdgeEnvelope(cam.ID, sessID, liveEnv)
+	if rt := h.Runtime(cam.ID); rt.Stream != protocol.StreamStatusLive || rt.StreamError != "" {
+		t.Fatalf("expected StreamError empty for Live state, got %+v", rt)
+	}
+
+	// Return to Idle so executeStart failure rolls back to Idle.
+	idleEnv, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{Status: protocol.StreamStatusIdle})
+	h.HandleEdgeEnvelope(cam.ID, sessID, idleEnv)
+
+	// 3. executeStart idle rollback (undemanded on_demand camera) leaves StreamError == "".
+	edge.setSendErr(errors.New("ws send failed"))
+	if err := h.StartStream(cam); err == nil {
+		t.Fatal("expected StartStream error on failing sender")
+	}
+	if rt := h.Runtime(cam.ID); rt.Stream != protocol.StreamStatusIdle || rt.StreamError != "" {
+		t.Fatalf("executeStart idle rollback leaked StreamError: %+v", rt)
+	}
+}
+
+func TestHubOfflineTimerAndReconnectOnlineHooks(t *testing.T) {
+	t.Parallel()
+
+	tm := auth.NewTokenManager("internal")
+	h := New(tm, "cam.example.com:8890", "", time.Second, 30*time.Millisecond, newTestLogger())
+	defer h.Close()
+
+	var mu sync.Mutex
+	var events []bool
+	h.SetHooks(Hooks{
+		OnOnlineChange: func(_ store.Camera, online bool) {
+			mu.Lock()
+			events = append(events, online)
+			mu.Unlock()
+		},
+	})
+
+	cam := testCamera("cam-offline-hook", protocol.StreamModeOnDemand)
+	sess1 := h.RegisterEdge(cam, &fakeEdgeSender{})
+	waitUntil(t, 500*time.Millisecond, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(events) == 1 && events[0]
+	}, "expected initial OnOnlineChange(true)")
+
+	// Disconnect and wait past offlineGrace -> OnOnlineChange(false) fires.
+	h.UnregisterEdge(cam, sess1)
+	waitUntil(t, 500*time.Millisecond, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(events) == 2 && !events[1]
+	}, "expected OnOnlineChange(false) after offlineGrace")
+
+	// Reconnect after offline grace -> re-emits OnOnlineChange(true).
+	h.RegisterEdge(cam, &fakeEdgeSender{})
+	waitUntil(t, 500*time.Millisecond, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(events) == 3 && events[2]
+	}, "expected OnOnlineChange(true) on reconnect after offlineGrace")
+}
+
+func TestHubDisconnectBrowserSessionAndUser(t *testing.T) {
+	t.Parallel()
+
+	tm := auth.NewTokenManager("internal")
+	h := New(tm, "cam.example.com:8890", "", time.Second, time.Second, newTestLogger())
+	defer h.Close()
+
+	chA1, unsubA1 := h.SubscribeBrowser("user-a", "sess-a1")
+	defer unsubA1()
+	chA2, unsubA2 := h.SubscribeBrowser("user-a", "sess-a2")
+	defer unsubA2()
+	chA3, unsubA3 := h.SubscribeBrowser("user-a", "sess-a3")
+	defer unsubA3()
+	chB1, unsubB1 := h.SubscribeBrowser("user-b", "sess-b1")
+	defer unsubB1()
+
+	isClosed := func(ch <-chan protocol.BrowserEvent) bool {
+		select {
+		case _, ok := <-ch:
+			return !ok
+		default:
+			return false
+		}
+	}
+
+	// Empty-argument calls are no-ops.
+	h.DisconnectBrowserSession("")
+	h.DisconnectBrowserUser("", "sess-a1")
+	if isClosed(chA1) || isClosed(chA2) || isClosed(chA3) || isClosed(chB1) {
+		t.Fatal("empty-argument disconnect calls must be no-ops")
+	}
+
+	// DisconnectBrowserSession closes only matching session.
+	h.DisconnectBrowserSession("sess-a1")
+	if !isClosed(chA1) {
+		t.Fatal("expected chA1 closed by DisconnectBrowserSession")
+	}
+	if isClosed(chA2) || isClosed(chA3) || isClosed(chB1) {
+		t.Fatal("DisconnectBrowserSession closed unrelated channels")
+	}
+
+	// DisconnectBrowserUser with keepSessionHash preserves kept session and other users.
+	h.DisconnectBrowserUser("user-a", "sess-a2")
+	if !isClosed(chA3) {
+		t.Fatal("expected chA3 closed by DisconnectBrowserUser")
+	}
+	if isClosed(chA2) || isClosed(chB1) {
+		t.Fatal("DisconnectBrowserUser closed kept session or other user's session")
+	}
+
+	// DisconnectBrowserUser with empty keepSessionHash closes all remaining sessions for user-a.
+	h.DisconnectBrowserUser("user-a", "")
+	if !isClosed(chA2) {
+		t.Fatal("expected chA2 closed by DisconnectBrowserUser with empty keepSessionHash")
+	}
+	if isClosed(chB1) {
+		t.Fatal("DisconnectBrowserUser affected other user's session")
+	}
+}
+
+func TestHubRetryDelayLockedExponentialDoublingAndCapping(t *testing.T) {
+	t.Parallel()
+
+	tm := auth.NewTokenManager("internal")
+	h := New(tm, "cam.example.com:8890", "", time.Second, time.Second, newTestLogger())
+	defer h.Close()
+
+	h.SetRetryBackoff(2*time.Second, 30*time.Second)
+
+	want := []time.Duration{
+		2 * time.Second,  // attempt 0
+		4 * time.Second,  // attempt 1
+		8 * time.Second,  // attempt 2
+		16 * time.Second, // attempt 3
+		30 * time.Second, // attempt 4 (capped)
+		30 * time.Second, // attempt 5 (stays capped)
+		30 * time.Second, // attempt 6 (no overflow)
+	}
+	h.mu.RLock()
+	for attempt, exp := range want {
+		if got := h.retryDelayLocked(attempt); got != exp {
+			h.mu.RUnlock()
+			t.Fatalf("retryDelayLocked(%d) = %s, want %s", attempt, got, exp)
+		}
+	}
+	// Very large attempt count must cap without integer overflow.
+	if got := h.retryDelayLocked(100); got != 30*time.Second {
+		h.mu.RUnlock()
+		t.Fatalf("retryDelayLocked(100) = %s, want 30s", got)
+	}
+	h.mu.RUnlock()
+}

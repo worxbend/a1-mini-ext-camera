@@ -214,10 +214,14 @@ func (h *Hub) Runtime(camID string) CameraRuntime {
 	if !ok {
 		return CameraRuntime{Stream: protocol.StreamStatusIdle}
 	}
+	streamErr := ""
+	if cs.status == protocol.StreamStatusError {
+		streamErr = cs.statusDetail
+	}
 	rt := CameraRuntime{
 		Online:      cs.edge != nil,
 		Stream:      cs.status,
-		StreamError: cs.statusDetail,
+		StreamError: streamErr,
 		Recording:   cs.recording,
 		ViewerCount: len(cs.viewers),
 		Hello:       cs.hello,

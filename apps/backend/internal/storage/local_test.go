@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"testing"
 	"time"
 )
@@ -169,5 +170,37 @@ func TestLocalStorePutGetRangeListAndDirectoryRejection(t *testing.T) {
 	}
 	if _, err := store.Head(ctx, key); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound after Delete, got %v", err)
+	}
+}
+
+func TestLocalStoreRejectsInvalidAndMultiSlashRootKeys(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	store, err := NewLocalStore(rootDir)
+	if err != nil {
+		t.Fatalf("NewLocalStore failed: %v", err)
+	}
+
+	ctx := context.Background()
+	badKeys := []string{"", "/", "//", "///", "../escape", "a/../../escape"}
+
+	for _, key := range badKeys {
+		if err := store.Put(ctx, key, bytes.NewReader([]byte("x")), 1, "application/octet-stream"); err == nil {
+			t.Fatalf("Put(%q) unexpectedly succeeded", key)
+		}
+		if _, err := store.Head(ctx, key); err == nil || errors.Is(err, ErrNotFound) {
+			t.Fatalf("Head(%q) = %v, want invalid key error", key, err)
+		}
+		if _, err := store.GetRange(ctx, key, nil); err == nil || errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetRange(%q) = %v, want invalid key error", key, err)
+		}
+		if err := store.Delete(ctx, key); err == nil {
+			t.Fatalf("Delete(%q) unexpectedly succeeded", key)
+		}
+	}
+
+	if st, err := os.Stat(rootDir); err != nil || !st.IsDir() {
+		t.Fatalf("storage root damaged after invalid key calls: stat=%v err=%v", st, err)
 	}
 }

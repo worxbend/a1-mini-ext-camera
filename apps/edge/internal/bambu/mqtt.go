@@ -46,6 +46,10 @@ type Client struct {
 	connectPollInterval time.Duration
 	reconnectDelay      time.Duration
 
+	// emitMu serializes state transitions and onState delivery across HandleReportBytes
+	// and handleConnectionLost. Lock order is strictly acyclic: emitMu -> (onState / agent.writeMu) -> mu.
+	emitMu sync.Mutex
+
 	mu            sync.Mutex
 	state         protocol.PrinterState
 	hasState      bool
@@ -160,6 +164,11 @@ func (c *Client) Run(ctx context.Context) {
 		SetConnectRetryInterval(5 * time.Second).
 		SetKeepAlive(30 * time.Second)
 
+	if len(opts.Servers) == 0 {
+		c.logger.Error("refusing to start Bambu LAN MQTT with invalid broker URL", "host", c.cfg.Host, "port", c.cfg.Port)
+		return
+	}
+
 	opts.OnConnect = func(mc mqtt.Client) {
 		c.logger.Info("connected to Bambu A1 mini LAN MQTT (read-only)", "topic", topic)
 		tok := mc.Subscribe(topic, 0, func(_ mqtt.Client, msg mqtt.Message) {
@@ -185,7 +194,7 @@ func (c *Client) Run(ctx context.Context) {
 	}
 	client := factory(opts)
 
-	if !c.connectAndWait(ctx, client, pollInterval, "initial") {
+	if !c.connectAndWait(ctx, client, pollInterval, reconnectDelay, "initial") {
 		return
 	}
 
@@ -200,38 +209,57 @@ func (c *Client) Run(ctx context.Context) {
 				return
 			}
 			client.Disconnect(250)
+			timer := time.NewTimer(reconnectDelay)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-time.After(reconnectDelay):
+			case <-timer.C:
 			}
-			if !c.connectAndWait(ctx, client, pollInterval, "subscribe-retry") {
+			if !c.connectAndWait(ctx, client, pollInterval, reconnectDelay, "subscribe-retry") {
 				return
 			}
 		}
 	}
 }
 
-func (c *Client) connectAndWait(ctx context.Context, client mqtt.Client, pollInterval time.Duration, phase string) bool {
-	tok := client.Connect()
-	for !tok.WaitTimeout(pollInterval) {
+func (c *Client) connectAndWait(ctx context.Context, client mqtt.Client, pollInterval, reconnectDelay time.Duration, phase string) bool {
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		tok := client.Connect()
+		for !tok.WaitTimeout(pollInterval) {
+			if ctx.Err() != nil {
+				client.Disconnect(250)
+				return false
+			}
+		}
 		if ctx.Err() != nil {
 			client.Disconnect(250)
 			return false
 		}
+		err := tok.Error()
+		if err == nil {
+			return true
+		}
+		c.logger.Warn("bambu MQTT connect failed; retrying", "phase", phase, "error", err, "retry_in", reconnectDelay.String())
+		timer := time.NewTimer(reconnectDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
 	}
-	if ctx.Err() != nil {
-		client.Disconnect(250)
-		return false
-	}
-	if err := tok.Error(); err != nil {
-		c.logger.Warn("bambu MQTT connect returned error (auto-retry active)", "phase", phase, "error", err)
-	}
-	return true
 }
 
 func (c *Client) handleConnectionLost(err error, now time.Time) {
 	c.logger.Warn("bambu LAN MQTT connection lost", "error", err)
+
+	c.emitMu.Lock()
+	defer c.emitMu.Unlock()
+
 	c.mu.Lock()
 	c.state = protocol.PrinterState{
 		Connected: false,
@@ -245,6 +273,7 @@ func (c *Client) handleConnectionLost(err error, now time.Time) {
 	c.lastConnected = false
 	snap := c.state
 	c.mu.Unlock()
+
 	if c.onState != nil {
 		c.onState(snap)
 	}
@@ -258,6 +287,9 @@ func (c *Client) HandleReportBytes(payload []byte, now time.Time) bool {
 	if err := json.Unmarshal(payload, &env); err != nil || env.Print == nil {
 		return false
 	}
+
+	c.emitMu.Lock()
+	defer c.emitMu.Unlock()
 
 	c.mu.Lock()
 	prevConnected := c.state.Connected

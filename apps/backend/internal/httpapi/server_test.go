@@ -63,10 +63,11 @@ func (c *countingMediaStore) List(ctx context.Context, prefix string) ([]storage
 }
 
 type fakeEdge struct {
-	closed atomic.Bool
+	closed  atomic.Bool
+	sendErr error
 }
 
-func (f *fakeEdge) Send(protocol.Envelope) error { return nil }
+func (f *fakeEdge) Send(protocol.Envelope) error { return f.sendErr }
 func (f *fakeEdge) Close() error {
 	f.closed.Store(true)
 	return nil
@@ -276,21 +277,25 @@ func TestCSRFGuardStrictOriginAndFetchSite(t *testing.T) {
 	cookie := loginSession(t, env.srv, "admin", "test-admin-password")
 
 	cases := []struct {
-		name      string
-		fetchSite string
-		origin    string
-		host      string
-		xfp       string
-		remote    string
-		wantCode  int
+		name       string
+		fetchSites []string
+		origins    []string
+		host       string
+		xfp        string
+		remote     string
+		wantCode   int
 	}{
-		{"sec-fetch-site cross-site blocked", "cross-site", "", "cam.example.com", "", "198.51.100.1:1234", http.StatusForbidden},
-		{"sec-fetch-site same-site blocked", "same-site", "", "cam.example.com", "", "198.51.100.1:1234", http.StatusForbidden},
-		{"origin null blocked", "same-origin", "null", "cam.example.com", "", "198.51.100.1:1234", http.StatusForbidden},
-		{"origin mismatch blocked", "same-origin", "https://evil.example.com", "cam.example.com", "", "198.51.100.1:1234", http.StatusForbidden},
-		{"origin matches PublicURL allowed", "same-origin", "https://cam.example.com", "localhost:8080", "", "198.51.100.1:1234", http.StatusNoContent},
-		{"untrusted X-Forwarded-Proto ignored", "same-origin", "https://local.test", "local.test", "https", "198.51.100.1:1234", http.StatusForbidden},
-		{"trusted proxy X-Forwarded-Proto allowed", "same-origin", "https://local.test", "local.test", "https", "127.0.0.1:1234", http.StatusNoContent},
+		{"sec-fetch-site cross-site blocked", []string{"cross-site"}, nil, "cam.example.com", "", "198.51.100.1:1234", http.StatusForbidden},
+		{"sec-fetch-site same-site blocked", []string{"same-site"}, nil, "cam.example.com", "", "198.51.100.1:1234", http.StatusForbidden},
+		{"duplicate sec-fetch-site with cross-site blocked", []string{"same-origin", "cross-site"}, nil, "cam.example.com", "", "198.51.100.1:1234", http.StatusForbidden},
+		{"origin null blocked", []string{"same-origin"}, []string{"null"}, "cam.example.com", "", "198.51.100.1:1234", http.StatusForbidden},
+		{"origin mismatch blocked", []string{"same-origin"}, []string{"https://evil.example.com"}, "cam.example.com", "", "198.51.100.1:1234", http.StatusForbidden},
+		{"duplicate origin headers blocked", []string{"same-origin"}, []string{"https://cam.example.com", "https://cam.example.com"}, "cam.example.com", "", "198.51.100.1:1234", http.StatusForbidden},
+		{"origin with userinfo blocked", []string{"same-origin"}, []string{"https://user@cam.example.com"}, "cam.example.com", "", "198.51.100.1:1234", http.StatusForbidden},
+		{"origin with trailing question mark blocked", []string{"same-origin"}, []string{"https://cam.example.com?"}, "cam.example.com", "", "198.51.100.1:1234", http.StatusForbidden},
+		{"origin matches PublicURL allowed", []string{"same-origin"}, []string{"https://cam.example.com"}, "localhost:8080", "", "198.51.100.1:1234", http.StatusNoContent},
+		{"untrusted X-Forwarded-Proto ignored", []string{"same-origin"}, []string{"https://local.test"}, "local.test", "https", "198.51.100.1:1234", http.StatusForbidden},
+		{"trusted proxy X-Forwarded-Proto allowed", []string{"same-origin"}, []string{"https://local.test"}, "local.test", "https", "127.0.0.1:1234", http.StatusNoContent},
 	}
 
 	for _, tc := range cases {
@@ -298,11 +303,11 @@ func TestCSRFGuardStrictOriginAndFetchSite(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
 			req.Host = tc.host
 			req.RemoteAddr = tc.remote
-			if tc.fetchSite != "" {
-				req.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+			for _, fs := range tc.fetchSites {
+				req.Header.Add("Sec-Fetch-Site", fs)
 			}
-			if tc.origin != "" {
-				req.Header.Set("Origin", tc.origin)
+			for _, orig := range tc.origins {
+				req.Header.Add("Origin", orig)
 			}
 			if tc.xfp != "" {
 				req.Header.Set("X-Forwarded-Proto", tc.xfp)
@@ -1660,5 +1665,265 @@ func TestMediaProxyZeroWasted416CallsRangeIfRangeMultiINMHeadAndDownload(t *test
 	rec = doAuthReq(env.srv, cookie, http.MethodGet, thumbURL+"?download=1", "")
 	if rec.Code != http.StatusOK || rec.Header().Get("Content-Disposition") != `attachment; filename="`+item.ID+`.jpg"` {
 		t.Fatalf("jpg ?download=1: code=%d cd=%q", rec.Code, rec.Header().Get("Content-Disposition"))
+	}
+}
+
+func TestMediaProxyZeroByteRangeNotSatisfiableWithoutHeadCalls(t *testing.T) {
+	t.Parallel()
+
+	env := newTestEnv(t)
+	cookie := loginSession(t, env.srv, "admin", "test-admin-password")
+	ctx := context.Background()
+
+	cam, err := env.st.CreateCamera(ctx, "Zero Byte Cam", "zero-byte-cam", "h-zb")
+	if err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+
+	// 1. 0-byte thumbnail (separate ThumbKey from video).
+	videoKey := "cameras/zero-byte-cam/timelapses/2026/12/v.mp4"
+	emptyThumbKey := "cameras/zero-byte-cam/timelapses/2026/12/v-empty.jpg"
+	_ = env.ms.Put(ctx, videoKey, bytes.NewReader([]byte("0123456789abcdef")), 16, "video/mp4")
+	_ = env.ms.Put(ctx, emptyThumbKey, bytes.NewReader(nil), 0, "image/jpeg")
+	thumbItem, err := env.st.CreateMediaItem(ctx, store.MediaItem{
+		CameraID: cam.ID, Kind: "timelapse", Title: "EmptyThumb",
+		ObjectKey: videoKey, ThumbKey: emptyThumbKey, ContentType: "video/mp4", SizeBytes: 16,
+	})
+	if err != nil {
+		t.Fatalf("CreateMediaItem thumbItem: %v", err)
+	}
+
+	env.ms.headCalls.Store(0)
+	env.ms.getRangeCalls.Store(0)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/media/"+thumbItem.ID+"/thumb", nil)
+	req.AddCookie(cookie)
+	req.Header.Set("Range", "bytes=0-3")
+	rec := httptest.NewRecorder()
+	env.srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestedRangeNotSatisfiable || rec.Header().Get("Content-Range") != "bytes */0" {
+		t.Fatalf("0-byte thumb range: code=%d cr=%q, want 416 bytes */0", rec.Code, rec.Header().Get("Content-Range"))
+	}
+	if env.ms.headCalls.Load() != 0 {
+		t.Fatalf("0-byte thumb 416 should not call MediaStore.Head, got headCalls=%d", env.ms.headCalls.Load())
+	}
+
+	// 2. 0-byte object whose SQLite SizeBytes is stale (non-zero, e.g. 64).
+	emptyObjKey := "cameras/zero-byte-cam/snapshots/2026/12/stale.jpg"
+	_ = env.ms.Put(ctx, emptyObjKey, bytes.NewReader(nil), 0, "image/jpeg")
+	staleItem, err := env.st.CreateMediaItem(ctx, store.MediaItem{
+		CameraID: cam.ID, Kind: "snapshot", Title: "StaleZero",
+		ObjectKey: emptyObjKey, ThumbKey: emptyObjKey, ContentType: "image/jpeg", SizeBytes: 64,
+	})
+	if err != nil {
+		t.Fatalf("CreateMediaItem staleItem: %v", err)
+	}
+
+	env.ms.headCalls.Store(0)
+	env.ms.getRangeCalls.Store(0)
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/media/"+staleItem.ID+"/file", nil)
+	req.AddCookie(cookie)
+	req.Header.Set("Range", "bytes=0-10")
+	rec = httptest.NewRecorder()
+	env.srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestedRangeNotSatisfiable || rec.Header().Get("Content-Range") != "bytes */0" {
+		t.Fatalf("0-byte stale SizeBytes range: code=%d cr=%q, want 416 bytes */0", rec.Code, rec.Header().Get("Content-Range"))
+	}
+	if env.ms.headCalls.Load() != 0 {
+		t.Fatalf("0-byte stale SizeBytes 416 should not call MediaStore.Head, got headCalls=%d", env.ms.headCalls.Load())
+	}
+}
+
+func TestRestartStreamPasswordLimitsAndAdditionalHTTPRoutes(t *testing.T) {
+	t.Parallel()
+
+	env := newTestEnv(t)
+	cookie := loginSession(t, env.srv, "admin", "test-admin-password")
+	ctx := context.Background()
+
+	// 1. GET /api/v1/info
+	infoRec := httptest.NewRecorder()
+	env.srv.ServeHTTP(infoRec, httptest.NewRequest(http.MethodGet, "/api/v1/info", nil))
+	if infoRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/info = %d: %s", infoRec.Code, infoRec.Body.String())
+	}
+	var infoResp struct {
+		Service        string   `json:"service"`
+		Version        string   `json:"version"`
+		StorageDriver  string   `json:"storage_driver"`
+		IngestProtocol string   `json:"ingest_protocol"`
+		BambuMQTTMode  string   `json:"bambu_mqtt_mode"`
+		Playback       []string `json:"playback"`
+	}
+	if err := json.Unmarshal(infoRec.Body.Bytes(), &infoResp); err != nil {
+		t.Fatalf("decode /api/v1/info: %v", err)
+	}
+	if infoResp.Service != "a1cam-backend" || infoResp.StorageDriver != "local" || infoResp.IngestProtocol != "srt" || infoResp.BambuMQTTMode != "read-only" {
+		t.Fatalf("unexpected /api/v1/info response: %+v", infoResp)
+	}
+
+	// 2. Seed camera, verify GET /api/v1/cameras, handleRestartStream (409 offline, 202 online, 502 transport failure).
+	cam, err := env.st.CreateCamera(ctx, "Routes Cam", "routes-cam", "h-routes")
+	if err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+	listRec := doAuthReq(env.srv, cookie, http.MethodGet, "/api/v1/cameras", "")
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/cameras = %d: %s", listRec.Code, listRec.Body.String())
+	}
+	var listResp struct {
+		Cameras []cameraView `json:"cameras"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil || len(listResp.Cameras) != 1 || listResp.Cameras[0].ID != cam.ID {
+		t.Fatalf("unexpected GET /api/v1/cameras: %s (err=%v)", listRec.Body.String(), err)
+	}
+
+	// Offline restart -> 409 "camera is offline".
+	offRec := doAuthReq(env.srv, cookie, http.MethodPost, "/api/v1/cameras/"+cam.ID+"/restart", "")
+	if offRec.Code != http.StatusConflict || !strings.Contains(offRec.Body.String(), "camera is offline") {
+		t.Fatalf("offline restart = %d: %s", offRec.Code, offRec.Body.String())
+	}
+
+	// Online restart -> 202 "restarting".
+	edgeOK := &fakeEdge{}
+	env.hub.RegisterEdge(cam, edgeOK)
+	okRec := doAuthReq(env.srv, cookie, http.MethodPost, "/api/v1/cameras/"+cam.ID+"/restart", "")
+	if okRec.Code != http.StatusAccepted || !strings.Contains(okRec.Body.String(), "restarting") {
+		t.Fatalf("online restart = %d: %s", okRec.Code, okRec.Body.String())
+	}
+
+	// Failing transport restart -> sanitized 502 "failed to restart stream" (never leaks raw error).
+	edgeFail := &fakeEdge{sendErr: errors.New("raw internal ws write pipe secret-addr=10.9.8.7")}
+	env.hub.RegisterEdge(cam, edgeFail)
+	failRec := doAuthReq(env.srv, cookie, http.MethodPost, "/api/v1/cameras/"+cam.ID+"/restart", "")
+	if failRec.Code != http.StatusBadGateway {
+		t.Fatalf("transport failure restart = %d, want 502 (body=%s)", failRec.Code, failRec.Body.String())
+	}
+	if strings.Contains(failRec.Body.String(), "secret-addr") || strings.Contains(failRec.Body.String(), "pipe") {
+		t.Fatalf("restart error leaked raw transport error: %s", failRec.Body.String())
+	}
+	if !strings.Contains(failRec.Body.String(), "failed to restart stream") {
+		t.Fatalf("expected sanitized restart error, got %s", failRec.Body.String())
+	}
+
+	// 3. DELETE /api/v1/cameras/{id}/watch releases viewer lease.
+	env.hub.RegisterEdge(cam, &fakeEdge{})
+	watchRec := doAuthReq(env.srv, cookie, http.MethodPost, "/api/v1/cameras/"+cam.ID+"/watch", `{"viewer_id":"v-del-test"}`)
+	if watchRec.Code != http.StatusOK || env.hub.Runtime(cam.ID).ViewerCount != 1 {
+		t.Fatalf("watch start failed: code=%d vc=%d", watchRec.Code, env.hub.Runtime(cam.ID).ViewerCount)
+	}
+	delWatchRec := doAuthReq(env.srv, cookie, http.MethodDelete, "/api/v1/cameras/"+cam.ID+"/watch?viewer_id=v-del-test", "")
+	if delWatchRec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE /watch = %d, want 204", delWatchRec.Code)
+	}
+	if env.hub.Runtime(cam.ID).ViewerCount != 0 {
+		t.Fatalf("expected ViewerCount=0 after DELETE /watch, got %d", env.hub.Runtime(cam.ID).ViewerCount)
+	}
+
+	// 4. POST /api/v1/cameras/{id}/recording/stop updates MediaMTX + Hub recording state.
+	var mtxRecCalls atomic.Int32
+	mtxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mtxRecCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mtxSrv.Close()
+	env.srv.deps.MediaMTX = mediamtx.NewClient(mtxSrv.URL, "internal-tok")
+
+	startRec := doAuthReq(env.srv, cookie, http.MethodPost, "/api/v1/cameras/"+cam.ID+"/recording/start", "")
+	if startRec.Code != http.StatusOK || !env.hub.Runtime(cam.ID).Recording {
+		t.Fatalf("recording/start = %d rec=%v", startRec.Code, env.hub.Runtime(cam.ID).Recording)
+	}
+	stopRec := doAuthReq(env.srv, cookie, http.MethodPost, "/api/v1/cameras/"+cam.ID+"/recording/stop", "")
+	if stopRec.Code != http.StatusOK || env.hub.Runtime(cam.ID).Recording {
+		t.Fatalf("recording/stop = %d rec=%v body=%s", stopRec.Code, env.hub.Runtime(cam.ID).Recording, stopRec.Body.String())
+	}
+	if mtxRecCalls.Load() < 2 {
+		t.Fatalf("expected MediaMTX called for start and stop, calls=%d", mtxRecCalls.Load())
+	}
+
+	// 5. DELETE /api/v1/alerts/channels/{id} (204 / 404) & GET /api/v1/alerts/events.
+	ch, err := env.st.CreateAlertChannel(ctx, store.AlertChannel{
+		Kind: "webhook", Name: "Delete Me", ConfigJSON: `{"url":"https://hooks.example.com/del"}`, Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateAlertChannel: %v", err)
+	}
+	delChRec := doAuthReq(env.srv, cookie, http.MethodDelete, "/api/v1/alerts/channels/"+ch.ID, "")
+	if delChRec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE alert channel = %d, want 204", delChRec.Code)
+	}
+	delCh404 := doAuthReq(env.srv, cookie, http.MethodDelete, "/api/v1/alerts/channels/"+ch.ID, "")
+	if delCh404.Code != http.StatusNotFound {
+		t.Fatalf("DELETE missing alert channel = %d, want 404", delCh404.Code)
+	}
+
+	if _, err := env.st.RecordAlertEvent(ctx, store.AlertEvent{
+		CameraID: cam.ID, RuleKey: "print_finished", DedupeKey: "ev:1", Message: "Print done",
+	}); err != nil {
+		t.Fatalf("RecordAlertEvent: %v", err)
+	}
+	evRec := doAuthReq(env.srv, cookie, http.MethodGet, "/api/v1/alerts/events", "")
+	if evRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/alerts/events = %d: %s", evRec.Code, evRec.Body.String())
+	}
+	var evResp struct {
+		Events []store.AlertEvent `json:"events"`
+	}
+	if err := json.Unmarshal(evRec.Body.Bytes(), &evResp); err != nil || len(evResp.Events) != 1 || evResp.Events[0].Message != "Print done" {
+		t.Fatalf("unexpected alert events response: %s (err=%v)", evRec.Body.String(), err)
+	}
+
+	// 6. POST /api/v1/auth/password validation 400s, per-IP rate limiting, and per-account rate limiting.
+	// Use a dedicated fresh testEnv for clean rate-limiter buckets.
+	pwEnvIP := newTestEnv(t)
+	pwCookieIP := loginSession(t, pwEnvIP.srv, "admin", "test-admin-password")
+	// Validation 400s (missing current_password / short new_password / >1024-byte new_password).
+	for _, body := range []string{
+		`{"current_password":"","new_password":"long-valid-password"}`,
+		`{"current_password":"test-admin-password","new_password":"short"}`,
+		`{"current_password":"test-admin-password","new_password":"` + strings.Repeat("x", 1025) + `"}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/password", strings.NewReader(body))
+		req.RemoteAddr = "198.51.100.20:1111"
+		req.AddCookie(pwCookieIP)
+		rec := httptest.NewRecorder()
+		pwEnvIP.srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("password validation %s = %d, want 400 (body=%s)", body, rec.Code, rec.Body.String())
+		}
+	}
+	// Exhaust remaining 2 tokens from the same IP (burst=5) -> 6th request gets 429 + Retry-After from per-IP limiter.
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/password", strings.NewReader(`{"current_password":"wrong","new_password":"brand-new-password"}`))
+		req.RemoteAddr = "198.51.100.20:1111"
+		req.AddCookie(pwCookieIP)
+		rec := httptest.NewRecorder()
+		pwEnvIP.srv.ServeHTTP(rec, req)
+		if i < 2 && rec.Code != http.StatusUnauthorized {
+			t.Fatalf("per-IP password attempt %d = %d, want 401", i, rec.Code)
+		}
+		if i == 2 {
+			if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+				t.Fatalf("expected per-IP 429 with Retry-After, got code=%d ra=%q body=%s", rec.Code, rec.Header().Get("Retry-After"), rec.Body.String())
+			}
+		}
+	}
+
+	// Per-account rate limiting across distinct client IPs (burst=5).
+	pwEnvAcct := newTestEnv(t)
+	pwCookieAcct := loginSession(t, pwEnvAcct.srv, "admin", "test-admin-password")
+	for i := 0; i < 6; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/password", strings.NewReader(`{"current_password":"wrong","new_password":"brand-new-password"}`))
+		req.RemoteAddr = "198.51.100." + string(rune('1'+i)) + ":2222"
+		req.AddCookie(pwCookieAcct)
+		rec := httptest.NewRecorder()
+		pwEnvAcct.srv.ServeHTTP(rec, req)
+		if i < 5 && rec.Code != http.StatusUnauthorized {
+			t.Fatalf("per-account password attempt %d = %d, want 401", i, rec.Code)
+		}
+		if i == 5 {
+			if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+				t.Fatalf("expected per-account 429 with Retry-After, got code=%d ra=%q body=%s", rec.Code, rec.Header().Get("Retry-After"), rec.Body.String())
+			}
+		}
 	}
 }

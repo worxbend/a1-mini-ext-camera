@@ -139,10 +139,11 @@ func (h *Hub) executeStart(attempt *startAttempt) error {
 			st.status == protocol.StreamStatusStarting {
 			if attempt.prevStatus == protocol.StreamStatusIdle && !h.isStreamDemandedLocked(st) {
 				st.status = protocol.StreamStatusIdle
+				st.statusDetail = ""
 			} else {
 				st.status = protocol.StreamStatusError
+				st.statusDetail = err.Error()
 			}
-			st.statusDetail = err.Error()
 			st.awaitingStartAck = false
 			st.startRequestID = ""
 			if h.isStreamDemandedLocked(st) {
@@ -287,6 +288,9 @@ func (h *Hub) StartStream(cam store.Camera) error {
 		return errors.New("camera edge agent is offline")
 	}
 	attempt := h.prepareStartLocked(cs, &cam, true, true)
+	if attempt != nil && !h.isStreamDemandedLocked(cs) && cs.idleTimer == nil {
+		h.scheduleIdleStopLocked(cs.edge.camera, cs)
+	}
 	h.mu.Unlock()
 
 	if attempt == nil {

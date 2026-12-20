@@ -174,13 +174,11 @@ export function VideoViewport(props: {
     },
   );
 
-  // Close the manual timelapse bar if a timelapse becomes active externally
+  // Close the manual timelapse bar when switching cameras, going offline, or entering an active timelapse
   createEffect(
-    () => Boolean(activeTimelapse()),
-    (isActive) => {
-      if (isActive) {
-        setShowTimelapseBar(false);
-      }
+    () => `${camId()}:${isOnline() ? 1 : 0}:${Boolean(activeTimelapse()) ? 1 : 0}`,
+    () => {
+      setShowTimelapseBar(false);
     },
   );
 
@@ -226,13 +224,15 @@ export function VideoViewport(props: {
 
   const handleSnapshot = async () => {
     if (busySnap() || !props.camera.runtime.online) return;
+    const targetCamId = props.camera.id;
+    const targetCamSlug = props.camera.slug;
     setBusySnap(true);
     try {
-      const res = await api.captureSnapshot(props.camera.id);
+      const res = await api.captureSnapshot(targetCamId);
       props.onToast("Snapshot captured to Oracle Object Storage");
       const a = document.createElement("a");
       a.href = `${res.file_url}?download=1`;
-      a.download = `${props.camera.slug}-${res.item.id}.jpg`;
+      a.download = `${targetCamSlug}-${res.item.id}.jpg`;
       a.click();
     } catch (err) {
       props.onToast(err instanceof Error ? err.message : "Snapshot failed");
@@ -354,7 +354,7 @@ export function VideoViewport(props: {
     document.addEventListener("fullscreenchange", onFullscreenChange);
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (props.compact) return;
+      if (props.compact || e.repeat) return;
       if (e.key === "Escape" && showTimelapseBar()) {
         setShowTimelapseBar(false);
         return;
@@ -656,7 +656,7 @@ export function VideoViewport(props: {
           <div class="flex items-center gap-1.5">
             <button
               type="submit"
-              disabled={busyTimelapse()}
+              disabled={busyTimelapse() || !props.camera.runtime.online}
               class="rounded-lg bg-indigo-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-400 disabled:opacity-50"
             >
               {busyTimelapse() ? "Starting..." : "Start"}

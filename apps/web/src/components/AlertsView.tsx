@@ -44,6 +44,7 @@ function summarizeChannel(ch: AlertChannel): string {
 function RuleRow(props: {
   rule: AlertRule;
   onSave: (rule: AlertRule, patch: UpdateAlertRuleRequest) => Promise<void>;
+  onToast: (msg: string) => void;
 }) {
   const [enabled, setEnabled] = createSignal(() => props.rule.enabled);
   const [threshold, setThreshold] = createSignal(() =>
@@ -53,6 +54,7 @@ function RuleRow(props: {
   );
   const [cooldown, setCooldown] = createSignal(() => String(props.rule.cooldown_sec));
   const [saving, setSaving] = createSignal(false);
+  let savingInFlight = false;
 
   const meta = createMemo(() => RULE_META[props.rule.rule_key] ?? { label: props.rule.rule_key });
   const bounds = createMemo(() => alertRuleThresholdBounds(props.rule.rule_key));
@@ -60,28 +62,53 @@ function RuleRow(props: {
     () => props.rule.threshold_value !== undefined && props.rule.threshold_value !== null,
   );
 
-  const handleSave = async () => {
+  const handleSave = async (e: SubmitEvent) => {
+    e.preventDefault();
+    if (saving() || savingInFlight) return;
+
+    const cdRaw = cooldown().trim();
+    const cdParsed = Number(cdRaw);
+    if (cdRaw === "" || !Number.isFinite(cdParsed) || cdParsed < 0 || cdParsed > 604800) {
+      props.onToast(`${meta().label}: cooldown must be between 0 and 604800 seconds`);
+      return;
+    }
+
+    const patch: UpdateAlertRuleRequest = {
+      enabled: enabled(),
+      cooldown_sec: Math.round(cdParsed),
+    };
+
+    if (hasThreshold()) {
+      const thRaw = threshold().trim();
+      const thParsed = Number(thRaw);
+      const b = bounds();
+      const unit = meta().thresholdUnit ?? "";
+      if (thRaw === "" || !Number.isFinite(thParsed)) {
+        props.onToast(`${meta().label}: threshold is required`);
+        return;
+      }
+      if (b && (thParsed < b.min || thParsed > b.max)) {
+        props.onToast(`${meta().label}: threshold must be between ${b.min}${unit} and ${b.max}${unit}`);
+        return;
+      }
+      patch.threshold_value = thParsed;
+    }
+
+    savingInFlight = true;
     setSaving(true);
     try {
-      const cd = Math.max(0, Math.round(Number(cooldown()) || 0));
-      const patch: UpdateAlertRuleRequest = {
-        enabled: enabled(),
-        cooldown_sec: cd,
-      };
-      if (hasThreshold() && threshold().trim() !== "") {
-        const parsed = Number(threshold());
-        if (Number.isFinite(parsed)) {
-          patch.threshold_value = parsed;
-        }
-      }
       await props.onSave(props.rule, patch);
     } finally {
+      savingInFlight = false;
       setSaving(false);
     }
   };
 
   return (
-    <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950/60 px-3.5 py-2.5 text-xs">
+    <form
+      onSubmit={handleSave}
+      class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950/60 px-3.5 py-2.5 text-xs"
+    >
       <label class="flex min-w-[180px] items-center gap-2 font-medium text-zinc-200">
         <input type="checkbox" checked={enabled()} onChange={(e) => setEnabled(e.currentTarget.checked)} />
         <span>{meta().label}</span>
@@ -94,6 +121,7 @@ function RuleRow(props: {
             <input
               type="number"
               step="any"
+              required
               min={bounds()?.min}
               max={bounds()?.max}
               aria-label={`${meta().label} threshold`}
@@ -109,6 +137,7 @@ function RuleRow(props: {
           <span>Cooldown (s)</span>
           <input
             type="number"
+            required
             min="0"
             max="604800"
             aria-label={`${meta().label} cooldown`}
@@ -119,15 +148,14 @@ function RuleRow(props: {
         </label>
 
         <button
-          type="button"
+          type="submit"
           disabled={saving()}
-          onClick={() => void handleSave()}
           class="rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
         >
           {saving() ? "Saving..." : "Save"}
         </button>
       </div>
-    </div>
+    </form>
   );
 }
 
@@ -529,7 +557,7 @@ export function AlertsView(props: { refreshSignal?: number; onToast: (msg: strin
           >
             <div class="mt-3 space-y-2">
               <For each={rules()} keyed={(r) => r.rule_key}>
-                {(rule) => <RuleRow rule={rule()} onSave={handleSaveRule} />}
+                {(rule) => <RuleRow rule={rule()} onSave={handleSaveRule} onToast={props.onToast} />}
               </For>
             </div>
           </Show>

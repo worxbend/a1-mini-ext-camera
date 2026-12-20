@@ -332,18 +332,30 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) csrfGuard(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if site := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); site != "" {
-			if !strings.EqualFold(site, "same-origin") {
-				writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request blocked"})
-				return
+		for _, rawSite := range r.Header.Values("Sec-Fetch-Site") {
+			if site := strings.TrimSpace(rawSite); site != "" {
+				if !strings.EqualFold(site, "same-origin") {
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request blocked"})
+					return
+				}
 			}
 		}
 
-		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-			if !s.isAllowedOrigin(r, origin) {
+		var origin string
+		for _, rawOrigin := range r.Header.Values("Origin") {
+			o := strings.TrimSpace(rawOrigin)
+			if o == "" {
+				continue
+			}
+			if origin != "" {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "origin mismatch blocked"})
 				return
 			}
+			origin = o
+		}
+		if origin != "" && !s.isAllowedOrigin(r, origin) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "origin mismatch blocked"})
+			return
 		}
 
 		next(w, r)
@@ -376,7 +388,7 @@ func (s *Server) isAllowedOrigin(r *http.Request, rawOrigin string) bool {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return false
 	}
-	if u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.Fragment != "" {
+	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return false
 	}
 	origScheme := strings.ToLower(u.Scheme)

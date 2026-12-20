@@ -69,6 +69,9 @@ func run() error {
 	loopCtx, cancelLoops := context.WithCancel(context.Background())
 	defer cancelLoops()
 
+	hookCtx, cancelHooks := context.WithCancel(context.Background())
+	defer cancelHooks()
+
 	st, err := store.Open(loopCtx, dbPath)
 	if err != nil {
 		logger.Error("failed to open sqlite store", "error", err)
@@ -118,47 +121,48 @@ func run() error {
 			mediaMgr.HandleFrameResult(requestID, res)
 		},
 		OnPrintEvent: func(ev hub.PrintEvent) {
-			workCtx := mediaMgr.WorkContext()
-			mediaMgr.HandlePrintEvent(workCtx, ev)
+			mediaMgr.HandlePrintEvent(hookCtx, ev)
 			switch ev.Kind {
 			case hub.PrintStarted:
-				_, err := alertEng.FireRuleAsync(workCtx, ev.Camera.ID, protocol.AlertRulePrintStarted, "print_started:"+ev.Camera.ID,
+				_, err := alertEng.FireRuleAsync(hookCtx, ev.Camera.ID, protocol.AlertRulePrintStarted, "print_started:"+ev.Camera.ID,
 					formatPrintMessage(ev.Camera.Name, "started printing", ev.State.SubtaskName))
 				logAlertErr(protocol.AlertRulePrintStarted, err)
 			case hub.PrintFinished:
-				_, err := alertEng.FireRuleAsync(workCtx, ev.Camera.ID, protocol.AlertRulePrintFinished, "print_finished:"+ev.Camera.ID,
+				_, err := alertEng.FireRuleAsync(hookCtx, ev.Camera.ID, protocol.AlertRulePrintFinished, "print_finished:"+ev.Camera.ID,
 					formatPrintMessage(ev.Camera.Name, "finished printing", ev.State.SubtaskName))
 				logAlertErr(protocol.AlertRulePrintFinished, err)
 			case hub.PrintFailed:
-				_, err := alertEng.FireRuleAsync(workCtx, ev.Camera.ID, protocol.AlertRulePrintFailed, "print_failed:"+ev.Camera.ID,
+				_, err := alertEng.FireRuleAsync(hookCtx, ev.Camera.ID, protocol.AlertRulePrintFailed, "print_failed:"+ev.Camera.ID,
 					formatPrintFailedMessage(ev.Camera.Name, ev.State.SubtaskName))
 				logAlertErr(protocol.AlertRulePrintFailed, err)
 			}
 		},
 		OnTelemetry: func(cam store.Camera, tel protocol.PiTelemetry) {
-			workCtx := mediaMgr.WorkContext()
-			_, err := alertEng.FireThresholdRuleAsync(workCtx, cam.ID, protocol.AlertRulePiOverheat, "overheat:"+cam.ID, tel.CPUTempC,
+			_, err := alertEng.FireThresholdRuleAsync(hookCtx, cam.ID, protocol.AlertRulePiOverheat, "overheat:"+cam.ID, tel.CPUTempC,
 				fmt.Sprintf("%s Pi Zero 2 W CPU temperature high: %.1f°C", cam.Name, tel.CPUTempC))
 			logAlertErr(protocol.AlertRulePiOverheat, err)
 			if tel.UnderVoltage || tel.ThrottledNow {
-				_, err := alertEng.FireRuleAsync(workCtx, cam.ID, protocol.AlertRulePiThrottled, "throttled:"+cam.ID,
+				_, err := alertEng.FireRuleAsync(hookCtx, cam.ID, protocol.AlertRulePiThrottled, "throttled:"+cam.ID,
 					fmt.Sprintf("%s Pi Zero 2 W throttling detected (flags=0x%x)", cam.Name, tel.ThrottledFlags))
 				logAlertErr(protocol.AlertRulePiThrottled, err)
 			}
 		},
 		OnOnlineChange: func(cam store.Camera, online bool) {
-			workCtx := mediaMgr.WorkContext()
 			if online {
-				_, err := alertEng.FireRuleAsync(workCtx, cam.ID, protocol.AlertRuleCameraOnline, "online:"+cam.ID,
+				_, err := alertEng.FireRuleAsync(hookCtx, cam.ID, protocol.AlertRuleCameraOnline, "online:"+cam.ID,
 					fmt.Sprintf("%s is back online", cam.Name))
 				logAlertErr(protocol.AlertRuleCameraOnline, err)
 			} else {
-				_, err := alertEng.FireRuleAsync(workCtx, cam.ID, protocol.AlertRuleCameraOffline, "offline:"+cam.ID,
+				_, err := alertEng.FireRuleAsync(hookCtx, cam.ID, protocol.AlertRuleCameraOffline, "offline:"+cam.ID,
 					fmt.Sprintf("%s went offline", cam.Name))
 				logAlertErr(protocol.AlertRuleCameraOffline, err)
 			}
 		},
 	})
+
+	// Sweep stale crash temp files synchronously before starting background loops or HTTP server
+	// so early HTTP requests using <stagingDir>/tmp cannot race with startup cleanup.
+	mediaMgr.SweepStagingTmp()
 
 	// Background scheduling loops stop immediately on shutdown while in-flight work drains separately.
 	go h.RunMaintenance(loopCtx)
@@ -225,7 +229,9 @@ func run() error {
 	}
 	cancelHTTP()
 
-	// 3. Close hub timers, edge/browser sessions, and hook queues within a bounded 3s sub-budget.
+	// 3. Cancel synchronous hub hook callbacks before closing hub timers, edge/browser sessions,
+	// and hook queues within a bounded 3s sub-budget.
+	cancelHooks()
 	hubCtx, cancelHub := context.WithTimeout(shutdownCtx, 3*time.Second)
 	hubDone := make(chan struct{})
 	go func() {

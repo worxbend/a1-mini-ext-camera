@@ -79,9 +79,6 @@ func NewOCIStore(cfg config.StorageConfig) (*OCIStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create OCI ObjectStorage client: %w", err)
 	}
-	if cfg.OCIRegion != "" {
-		client.SetRegion(cfg.OCIRegion)
-	}
 
 	// Avoid overall HTTP client timeouts killing large media streams while bounding connect/header stalls.
 	dialer := &net.Dialer{
@@ -94,6 +91,7 @@ func NewOCIStore(cfg config.StorageConfig) (*OCIStore, error) {
 			Proxy:                 http.ProxyFromEnvironment,
 			DialContext:           dialer.DialContext,
 			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
 			ResponseHeaderTimeout: 30 * time.Second,
 			IdleConnTimeout:       90 * time.Second,
 			MaxIdleConns:          100,
@@ -103,10 +101,14 @@ func NewOCIStore(cfg config.StorageConfig) (*OCIStore, error) {
 	}
 
 	// Disable nested SDK retries so retryOCI is the single retry loop (no 4x8 multiplicative retries).
+	customCfg := client.Configuration
 	noRetry := common.NoRetryPolicy()
-	client.SetCustomClientConfiguration(common.CustomClientConfiguration{
-		RetryPolicy: &noRetry,
-	})
+	customCfg.RetryPolicy = &noRetry
+	client.SetCustomClientConfiguration(customCfg)
+
+	if cfg.OCIRegion != "" {
+		client.SetRegion(cfg.OCIRegion)
+	}
 
 	return &OCIStore{
 		client:    client,

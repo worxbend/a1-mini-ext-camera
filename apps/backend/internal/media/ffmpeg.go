@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	rtspRWTimeoutMicros    = "10000000" // 10 seconds
+	rtspTimeoutMicros      = "10000000" // 10 seconds
 	maxRTSPSnapshotTimeout = 15 * time.Second
 	maxThumbnailTimeout    = 30 * time.Second
 	maxRotateMetaTimeout   = 2 * time.Minute
@@ -82,7 +82,7 @@ func (f *FFmpeg) ExtractRTSPFrame(ctx context.Context, rtspURL string) ([]byte, 
 	cmd := exec.CommandContext(callCtx, f.Bin,
 		"-hide_banner", "-loglevel", "error",
 		"-rtsp_transport", "tcp",
-		"-rw_timeout", rtspRWTimeoutMicros,
+		"-timeout", rtspTimeoutMicros,
 		"-i", rtspURL,
 		"-frames:v", "1",
 		"-q:v", "3",

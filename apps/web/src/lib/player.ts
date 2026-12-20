@@ -262,6 +262,7 @@ export function attachStreamPlayer(
     retryTimer = clearTimer(retryTimer);
     stopStatsPolling();
 
+    video.srcObject = null;
     if (pc) {
       pc.ontrack = null;
       pc.onconnectionstatechange = null;
@@ -293,6 +294,10 @@ export function attachStreamPlayer(
       nativeHlsActive = false;
       nativeHlsRefreshed = false;
       loadedNativeHlsUrl = null;
+      video.removeAttribute("src");
+      if (typeof video.load === "function") {
+        video.load();
+      }
     }
     if (hls) {
       hls.destroy();

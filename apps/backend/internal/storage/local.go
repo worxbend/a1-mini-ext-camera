@@ -34,13 +34,13 @@ func NewLocalStore(rootDir string) (*LocalStore, error) {
 func (s *LocalStore) Driver() string { return "local" }
 
 func (s *LocalStore) resolve(key string) (string, error) {
-	clean := filepath.Clean(filepath.FromSlash(strings.TrimPrefix(key, "/")))
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+	clean := filepath.Clean(filepath.FromSlash(strings.TrimLeft(key, "/")))
+	if clean == "." || clean == ".." || clean == string(filepath.Separator) || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("invalid object key %q", key)
 	}
 	full := filepath.Join(s.root, clean)
 	rel, err := filepath.Rel(s.root, full)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("object key escapes root: %q", key)
 	}
 	return full, nil

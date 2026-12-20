@@ -407,7 +407,12 @@ func (s *Server) handleRestartStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.deps.Hub.StartStream(cam); err != nil {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		s.deps.Logger.Warn("restart stream failed", "camera", cam.Slug, "error", err)
+		if isOfflineError(err) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "camera is offline"})
+			return
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to restart stream"})
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "restarting"})
@@ -436,12 +441,20 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func isOfflineError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "camera is offline") || strings.Contains(msg, "edge agent is offline")
+}
+
 func sanitizeSnapshotError(err error) string {
 	if err == nil {
 		return ""
 	}
 	msg := err.Error()
-	if strings.Contains(msg, "camera is offline") || strings.Contains(msg, "edge agent is offline") {
+	if isOfflineError(err) {
 		return "camera is offline"
 	}
 	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(msg, "timed out") {

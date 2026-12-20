@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -505,4 +506,154 @@ func TestEdgeWebSocketSendCloseLargePayloadAndDeleteRotationRace(t *testing.T) {
 	if err == nil || timedOut {
 		t.Fatalf("expected Hub.Close to close edge WS promptly, err=%v timedOut=%v", err, timedOut)
 	}
+}
+
+func TestBrowserWebSocketRaceWithLogoutAndPasswordChange(t *testing.T) {
+	t.Parallel()
+
+	assertNoLingeringSubscription := func(t *testing.T, env *testEnv, conns []*websocket.Conn, probeMarker string) {
+		t.Helper()
+		env.hub.Broadcast(protocol.BrowserEvent{
+			Type:    protocol.BrowserEventAlert,
+			Payload: map[string]string{"probe": probeMarker},
+		})
+		for idx, c := range conns {
+			if c == nil {
+				continue
+			}
+			defer func(conn *websocket.Conn) { _ = conn.CloseNow() }(c)
+			rCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			for {
+				_, data, err := c.Read(rCtx)
+				if err != nil {
+					if rCtx.Err() != nil {
+						cancel()
+						t.Fatalf("conn %d stayed subscribed after revocation (%s): %v", idx, probeMarker, err)
+					}
+					break
+				}
+				if strings.Contains(string(data), probeMarker) {
+					cancel()
+					t.Fatalf("conn %d received post-revocation event %q: %s", idx, probeMarker, string(data))
+				}
+			}
+			cancel()
+		}
+	}
+
+	// 1. Concurrent browser WS dials racing with POST /api/v1/auth/logout.
+	t.Run("logout race", func(t *testing.T) {
+		t.Parallel()
+		env := newTestEnv(t)
+		ts := httptest.NewServer(env.srv)
+		defer ts.Close()
+		wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/v1/events"
+
+		for round := 0; round < 4; round++ {
+			sess := loginSession(t, env.srv, "admin", "test-admin-password")
+			const dialers = 6
+			conns := make([]*websocket.Conn, dialers)
+			startCh := make(chan struct{})
+			var wg sync.WaitGroup
+
+			for i := 0; i < dialers; i++ {
+				i := i
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-startCh
+					dCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer cancel()
+					c, _, err := websocket.Dial(dCtx, wsURL, &websocket.DialOptions{
+						HTTPHeader: http.Header{
+							"Cookie":         {sess.String()},
+							"Origin":         {"https://cam.example.com"},
+							"Sec-Fetch-Site": {"same-origin"},
+						},
+					})
+					if err == nil {
+						conns[i] = c
+					}
+				}()
+			}
+
+			logoutCode := make(chan int, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startCh
+				rec := doAuthReq(env.srv, sess, http.MethodPost, "/api/v1/auth/logout", "")
+				logoutCode <- rec.Code
+			}()
+
+			close(startCh)
+			wg.Wait()
+			if code := <-logoutCode; code != http.StatusNoContent {
+				t.Fatalf("round %d logout = %d, want 204", round, code)
+			}
+			assertNoLingeringSubscription(t, env, conns, "post-logout-probe")
+		}
+	})
+
+	// 2. Concurrent browser WS dials racing with POST /api/v1/auth/password.
+	t.Run("password change race", func(t *testing.T) {
+		t.Parallel()
+		env := newTestEnv(t)
+		ts := httptest.NewServer(env.srv)
+		defer ts.Close()
+		wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/v1/events"
+
+		curPass := "test-admin-password"
+		for round := 0; round < 3; round++ {
+			nextPass := "rotated-race-pass-" + string(rune('a'+round))
+			sess := loginSession(t, env.srv, "admin", curPass)
+			const dialers = 6
+			conns := make([]*websocket.Conn, dialers)
+			startCh := make(chan struct{})
+			var wg sync.WaitGroup
+
+			for i := 0; i < dialers; i++ {
+				i := i
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-startCh
+					dCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer cancel()
+					c, _, err := websocket.Dial(dCtx, wsURL, &websocket.DialOptions{
+						HTTPHeader: http.Header{
+							"Cookie":         {sess.String()},
+							"Origin":         {"https://cam.example.com"},
+							"Sec-Fetch-Site": {"same-origin"},
+						},
+					})
+					if err == nil {
+						conns[i] = c
+					}
+				}()
+			}
+
+			pwCode := make(chan int, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startCh
+				body := `{"current_password":"` + curPass + `","new_password":"` + nextPass + `"}`
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/password", strings.NewReader(body))
+				req.RemoteAddr = "198.51.100." + string(rune('1'+round)) + ":4321"
+				req.AddCookie(sess)
+				rec := httptest.NewRecorder()
+				env.srv.ServeHTTP(rec, req)
+				pwCode <- rec.Code
+			}()
+
+			close(startCh)
+			wg.Wait()
+			if code := <-pwCode; code != http.StatusOK {
+				t.Fatalf("round %d change password = %d, want 200", round, code)
+			}
+			curPass = nextPass
+			assertNoLingeringSubscription(t, env, conns, "post-password-probe")
+		}
+	})
 }

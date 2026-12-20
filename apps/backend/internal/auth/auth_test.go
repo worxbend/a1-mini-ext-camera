@@ -2,6 +2,7 @@ package auth
 
 import (
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -339,5 +340,168 @@ func TestConfigTrustedProxies(t *testing.T) {
 
 	if _, err := config.ParseTrustedProxies("not-an-ip"); err == nil {
 		t.Fatal("expected invalid trusted proxy entry to return error")
+	}
+}
+
+func TestConsumeUploadTokenPreservesNonUploadTokens(t *testing.T) {
+	t.Parallel()
+
+	tm := NewTokenManager("internal-secret-xyz")
+	pub := tm.MintPublishToken("cam-1", "cam_a1mini", time.Minute)
+	play := tm.MintPlaybackToken("cam-1", "cam_a1mini", time.Minute)
+	expiredUpload := tm.MintUploadToken("cam-1", "snapshot", "", 0, -time.Second)
+
+	// Attempting to consume a publish or playback token as an upload token must fail WITHOUT revoking them.
+	if _, ok := tm.ConsumeUploadToken(pub); ok {
+		t.Fatal("expected ConsumeUploadToken to reject publish token")
+	}
+	if _, ok := tm.ConsumeUploadToken(play); ok {
+		t.Fatal("expected ConsumeUploadToken to reject playback token")
+	}
+
+	// Both tokens must still validate normally via MediaMTX afterwards.
+	if !tm.ValidateMediaMTX(protocol.MediaMTXAuthRequest{
+		Action: "publish", Path: "cam_a1mini", Protocol: "srt", User: "edge", Password: pub,
+	}) {
+		t.Fatal("expected publish token to remain valid after rejected ConsumeUploadToken")
+	}
+	if !tm.ValidateMediaMTX(protocol.MediaMTXAuthRequest{
+		Action: "read", Path: "cam_a1mini", Protocol: "webrtc", Token: play,
+	}) {
+		t.Fatal("expected playback token to remain valid after rejected ConsumeUploadToken")
+	}
+
+	// Expired upload token is rejected and pruned from the map.
+	if _, ok := tm.ConsumeUploadToken(expiredUpload); ok {
+		t.Fatal("expected expired upload token to be rejected")
+	}
+	tm.mu.Lock()
+	_, stillPresent := tm.tokens[expiredUpload]
+	tm.mu.Unlock()
+	if stillPresent {
+		t.Fatal("expected expired upload token to be removed on ConsumeUploadToken")
+	}
+}
+
+func TestTokenGeneratorsAndHashToken(t *testing.T) {
+	t.Parallel()
+
+	// Known SHA-256 vector for empty input.
+	const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	if got := HashToken(""); got != emptySHA256 {
+		t.Fatalf("HashToken(\"\") = %q, want %q", got, emptySHA256)
+	}
+
+	camPlain1, camHash1, err := GenerateCameraToken()
+	if err != nil {
+		t.Fatalf("GenerateCameraToken #1 failed: %v", err)
+	}
+	camPlain2, camHash2, err := GenerateCameraToken()
+	if err != nil {
+		t.Fatalf("GenerateCameraToken #2 failed: %v", err)
+	}
+	if !strings.HasPrefix(camPlain1, "a1cam_") || len(camPlain1) <= len("a1cam_")+32 {
+		t.Fatalf("unexpected camera token format: %q", camPlain1)
+	}
+	if camPlain1 == camPlain2 || camHash1 == camHash2 {
+		t.Fatal("expected distinct camera tokens across calls")
+	}
+	if camHash1 != HashToken(camPlain1) || camHash1 != strings.ToLower(camHash1) {
+		t.Fatalf("camera token hash mismatch: %q vs %q", camHash1, HashToken(camPlain1))
+	}
+	if decoded, err := hex.DecodeString(camHash1); err != nil || len(decoded) != 32 {
+		t.Fatalf("camera token hash is not 32-byte hex: len=%d err=%v", len(decoded), err)
+	}
+
+	sessPlain1, sessHash1, err := GenerateSessionToken()
+	if err != nil {
+		t.Fatalf("GenerateSessionToken #1 failed: %v", err)
+	}
+	sessPlain2, sessHash2, err := GenerateSessionToken()
+	if err != nil {
+		t.Fatalf("GenerateSessionToken #2 failed: %v", err)
+	}
+	if strings.HasPrefix(sessPlain1, "a1cam_") || len(sessPlain1) < 40 {
+		t.Fatalf("unexpected session token format: %q", sessPlain1)
+	}
+	if sessPlain1 == sessPlain2 || sessHash1 == sessHash2 {
+		t.Fatal("expected distinct session tokens across calls")
+	}
+	if sessHash1 != HashToken(sessPlain1) || sessHash1 != strings.ToLower(sessHash1) {
+		t.Fatalf("session token hash mismatch: %q vs %q", sessHash1, HashToken(sessPlain1))
+	}
+	if decoded, err := hex.DecodeString(sessHash1); err != nil || len(decoded) != 32 {
+		t.Fatalf("session token hash is not 32-byte hex: len=%d err=%v", len(decoded), err)
+	}
+}
+
+func TestRateLimiterPublicAllowAndAllowWithRetry(t *testing.T) {
+	t.Parallel()
+
+	rl := NewRateLimiter(2, 60)
+	if !rl.Allow("client-a") || !rl.Allow("client-a") {
+		t.Fatal("expected first two Allow calls for client-a to succeed")
+	}
+	if rl.Allow("client-a") {
+		t.Fatal("expected third immediate Allow call for client-a to be denied")
+	}
+	// Separate key has an independent bucket.
+	if !rl.Allow("client-b") {
+		t.Fatal("expected first Allow call for client-b to succeed")
+	}
+
+	// AllowWithRetry returns zero retry-after while tokens remain and positive duration when denied.
+	rlRetry := NewRateLimiter(1, 30)
+	if ok, retry := rlRetry.AllowWithRetry("client-c"); !ok || retry != 0 {
+		t.Fatalf("first AllowWithRetry = (%v, %v), want (true, 0)", ok, retry)
+	}
+	if ok, retry := rlRetry.AllowWithRetry("client-c"); ok || retry <= 0 {
+		t.Fatalf("second AllowWithRetry = (%v, %v), want (false, >0)", ok, retry)
+	}
+
+	// Zero refill rate and non-positive burst clamp cleanly.
+	rlStatic := NewRateLimiter(0, 0)
+	if ok, retry := rlStatic.AllowWithRetry("client-d"); !ok || retry != 0 {
+		t.Fatalf("clamped burst first AllowWithRetry = (%v, %v), want (true, 0)", ok, retry)
+	}
+	if ok, retry := rlStatic.AllowWithRetry("client-d"); ok || retry != time.Hour {
+		t.Fatalf("zero-refill second AllowWithRetry = (%v, %v), want (false, 1h)", ok, retry)
+	}
+}
+
+func TestValidateMediaMTXFailClosedEmptyInternalTokenAndUnsupportedActions(t *testing.T) {
+	t.Parallel()
+
+	// Empty internalMTXToken must fail closed for internal API and internal RTSP requests.
+	tmEmpty := NewTokenManager("")
+	emptyInternalReqs := []protocol.MediaMTXAuthRequest{
+		{Action: "api", User: "internal", Password: ""},
+		{Action: "api", Token: ""},
+		{Action: "read", Protocol: "rtsp", Path: "cam_a1mini", User: "internal", Password: ""},
+		{Action: "read", Protocol: "rtsp", Path: "cam_a1mini", Token: ""},
+	}
+	for _, req := range emptyInternalReqs {
+		if tmEmpty.ValidateMediaMTX(req) {
+			t.Fatalf("expected fail-closed denial with empty internalMTXToken for %+v", req)
+		}
+	}
+
+	// Unsupported actions (metrics, pprof) must always be denied, even with internal credentials or valid scoped tokens.
+	tm := NewTokenManager("internal-secret-xyz")
+	pub := tm.MintPublishToken("cam-1", "cam_a1mini", time.Minute)
+	play := tm.MintPlaybackToken("cam-1", "cam_a1mini", time.Minute)
+
+	for _, action := range []string{"metrics", "pprof"} {
+		reqs := []protocol.MediaMTXAuthRequest{
+			{Action: action, User: "internal", Password: "internal-secret-xyz"},
+			{Action: action, Token: "internal-secret-xyz"},
+			{Action: action, Path: "cam_a1mini", Protocol: "srt", User: "edge", Password: pub},
+			{Action: action, Path: "cam_a1mini", Protocol: "webrtc", Token: play},
+		}
+		for _, req := range reqs {
+			if tm.ValidateMediaMTX(req) {
+				t.Fatalf("expected unsupported action %q denied for %+v", action, req)
+			}
+		}
 	}
 }

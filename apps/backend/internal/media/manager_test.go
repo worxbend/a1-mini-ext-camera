@@ -925,7 +925,7 @@ func TestAsyncPrintFinishedDedupAndRollbackSurvivesCancelledCtx(t *testing.T) {
 	_ = os.MkdirAll(tmpDir, 0o750)
 	staleFile := filepath.Join(tmpDir, "rot-crashed.mp4")
 	_ = os.WriteFile(staleFile, []byte("leftover"), 0o640)
-	mgr.sweepStagingTmp()
+	mgr.SweepStagingTmp()
 	if _, err := os.Stat(staleFile); !os.IsNotExist(err) {
 		t.Fatalf("expected stale tmp file swept, err=%v", err)
 	}
@@ -1611,4 +1611,446 @@ func TestBackupUTCDayBoundarySingleRetentionAndShutdownCancel(t *testing.T) {
 	if err := <-backupErrCh; !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected RunDailyBackup canceled on Shutdown expiry, got %v", err)
 	}
+}
+
+func TestFFmpegExtractRTSPFrameTimeoutArgs(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	argsFile := filepath.Join(tmp, "rtsp-args.txt")
+	script := filepath.Join(tmp, "fake-ffmpeg-rtsp.sh")
+	body := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"" + argsFile + "\"\nprintf 'fake-jpeg'\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("write fake ffmpeg script: %v", err)
+	}
+
+	ff := NewFFmpeg(script)
+	out, err := ff.ExtractRTSPFrame(context.Background(), "rtsp://mediamtx:8554/cam_a1")
+	if err != nil {
+		t.Fatalf("ExtractRTSPFrame: %v", err)
+	}
+	if string(out) != "fake-jpeg" {
+		t.Fatalf("ExtractRTSPFrame stdout=%q, want fake-jpeg", string(out))
+	}
+
+	raw, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read args file: %v", err)
+	}
+	args := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	indexOf := func(target string) int {
+		for i, a := range args {
+			if a == target {
+				return i
+			}
+		}
+		return -1
+	}
+
+	rtspIdx := indexOf("-rtsp_transport")
+	toIdx := indexOf("-timeout")
+	inIdx := indexOf("-i")
+	if indexOf("-rw_timeout") != -1 {
+		t.Fatalf("deprecated -rw_timeout must not be passed for RTSP: %v", args)
+	}
+	if rtspIdx < 0 || toIdx < 0 || inIdx < 0 || rtspIdx >= inIdx || toIdx >= inIdx {
+		t.Fatalf("expected -rtsp_transport tcp and -timeout 10000000 before -i, got %v", args)
+	}
+	if args[rtspIdx+1] != "tcp" || args[toIdx+1] != rtspTimeoutMicros {
+		t.Fatalf("unexpected RTSP transport/timeout values: %v", args)
+	}
+}
+
+func TestSupersededTimelapseFinalizationMidPrintIntervalAndBusyStreamingFallback(t *testing.T) {
+	t.Parallel()
+
+	tr := &fakeTranscoder{rtspFrame: []byte("rtsp-tl-frame")}
+	mgr, st, _, h, _ := newTestMediaEnv(t, tr)
+	mgr.intervalTickUnit = 50 * time.Millisecond // 5s clamped -> 250ms tick
+	ctx := context.Background()
+
+	cam, err := st.CreateCamera(ctx, "Hybrid Cam", "hybrid-cam", "hash-hyb")
+	if err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+	cam.TimelapseConfig = protocol.TimelapseConfig{
+		Enabled:     true,
+		TriggerMode: "layer",
+		IntervalSec: 5,
+		OutputFPS:   24,
+	}
+	if err := st.UpdateCamera(ctx, cam); err != nil {
+		t.Fatalf("UpdateCamera: %v", err)
+	}
+
+	// 1. Superseding an active automatic job with >= 2 frames finalizes it asynchronously with "(superseded)".
+	job1, err := mgr.startTimelapseJob(cam, "print-one.3mf", "layer", 30, 24, false, false)
+	if err != nil {
+		t.Fatalf("start job1: %v", err)
+	}
+	if err := mgr.stageTimelapseFrame(cam, job1.id, 1, []byte("f1")); err != nil {
+		t.Fatalf("stage job1 f1: %v", err)
+	}
+	if err := mgr.stageTimelapseFrame(cam, job1.id, 2, []byte("f2")); err != nil {
+		t.Fatalf("stage job1 f2: %v", err)
+	}
+
+	// Supersede job1 with job2.
+	job2, err := mgr.startTimelapseJob(cam, "print-two.3mf", "layer", 30, 24, false, false)
+	if err != nil {
+		t.Fatalf("start job2: %v", err)
+	}
+	if cur := mgr.ActiveTimelapse(cam.ID); cur == nil || cur.JobID != job2.id {
+		t.Fatalf("expected active job2, got %+v", cur)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		items, _ := st.ListMediaItems(ctx, store.MediaFilter{CameraID: cam.ID, Kind: "timelapse"})
+		if len(items) == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	items, err := st.ListMediaItems(ctx, store.MediaFilter{CameraID: cam.ID, Kind: "timelapse"})
+	if err != nil || len(items) != 1 || !strings.Contains(items[0].Title, "print-one.3mf (superseded)") {
+		t.Fatalf("expected superseded timelapse finalized, got %+v (err=%v)", items, err)
+	}
+	if _, err := os.Stat(job1.framesDir); !os.IsNotExist(err) {
+		t.Fatalf("expected superseded job1 framesDir removed after upload, err=%v", err)
+	}
+
+	// Superseding job2 (< 2 frames) removes job2.framesDir immediately without creating a timelapse.
+	if err := mgr.stageTimelapseFrame(cam, job2.id, 1, []byte("only-one")); err != nil {
+		t.Fatalf("stage job2 f1: %v", err)
+	}
+	job3, err := mgr.startTimelapseJob(cam, "print-three.3mf", "layer", 30, 24, false, false)
+	if err != nil {
+		t.Fatalf("start job3: %v", err)
+	}
+	if _, err := os.Stat(job2.framesDir); !os.IsNotExist(err) {
+		t.Fatalf("expected <2-frame superseded job2 framesDir removed immediately, err=%v", err)
+	}
+	mgr.AbortCameraTimelapse(cam.ID)
+	_ = job3
+
+	// 2. Mid-print LayerAdvanced in interval mode recovers an active interval job, seeds lastLayer,
+	// and updates lastLayer + broadcasts TimelapseStatus on subsequent LayerAdvanced events.
+	ch, unsub := h.SubscribeBrowser("user-1", "sess-tl")
+	defer unsub()
+
+	cam.TimelapseConfig = protocol.TimelapseConfig{
+		Enabled:     true,
+		TriggerMode: "interval",
+		IntervalSec: 3600, // very long tick so interval ticker won't interfere with layer assertions
+		OutputFPS:   24,
+	}
+	_ = st.UpdateCamera(ctx, cam)
+
+	mgr.HandlePrintEvent(ctx, hub.PrintEvent{
+		Kind:   hub.LayerAdvanced,
+		Camera: cam,
+		State:  protocol.PrinterState{GCodeState: "RUNNING", SubtaskName: "interval-recover.3mf", LayerNum: 12},
+	})
+	cur := mgr.ActiveTimelapse(cam.ID)
+	if cur == nil || cur.TriggerMode != "interval" || cur.SubtaskName != "interval-recover.3mf" || cur.LastLayer != 12 {
+		t.Fatalf("expected mid-print interval recovery with LastLayer=12, got %+v", cur)
+	}
+
+	// Drain initial broadcasts before checking layer update broadcast.
+	for len(ch) > 0 {
+		<-ch
+	}
+	mgr.HandlePrintEvent(ctx, hub.PrintEvent{
+		Kind:   hub.LayerAdvanced,
+		Camera: cam,
+		State:  protocol.PrinterState{GCodeState: "RUNNING", SubtaskName: "interval-recover.3mf", LayerNum: 15},
+	})
+	cur = mgr.ActiveTimelapse(cam.ID)
+	if cur == nil || cur.LastLayer != 15 {
+		t.Fatalf("expected interval LastLayer updated to 15, got %+v", cur)
+	}
+	gotBroadcast := false
+	for len(ch) > 0 {
+		ev := <-ch
+		if ev.Type == protocol.BrowserEventTimelapseStatus {
+			if stPayload, ok := ev.Payload.(protocol.TimelapseStatus); ok && stPayload.LastLayer == 15 {
+				gotBroadcast = true
+			}
+		}
+	}
+	if !gotBroadcast {
+		t.Fatal("expected BrowserEventTimelapseStatus broadcast with updated LastLayer=15")
+	}
+	mgr.AbortCameraTimelapse(cam.ID)
+
+	// 3. Idle captureTimelapseForJob sends with SendCommandWithID and falls back to RTSP on busy_streaming.
+	cam.TimelapseConfig = protocol.TimelapseConfig{
+		Enabled:     true,
+		TriggerMode: "layer",
+		IntervalSec: 30,
+		OutputFPS:   24,
+	}
+	_ = st.UpdateCamera(ctx, cam)
+
+	var sentReqIDs []string
+	var reqMu sync.Mutex
+	var replyMode atomic.Int32 // 0 = busy_streaming, 1 = error
+	edge := &mockEdgeSender{
+		onSend: func(env protocol.Envelope) {
+			if env.Type != protocol.TypeCaptureFrame {
+				return
+			}
+			reqMu.Lock()
+			sentReqIDs = append(sentReqIDs, env.RequestID)
+			reqMu.Unlock()
+			go func() {
+				if replyMode.Load() == 0 {
+					mgr.HandleFrameResult(env.RequestID, protocol.FrameResultPayload{
+						Status: protocol.FrameResultBusyStreaming,
+						Detail: "rpicam-vid active",
+					})
+				} else {
+					mgr.HandleFrameResult(env.RequestID, protocol.FrameResultPayload{
+						Status: protocol.FrameResultError,
+						Detail: "csi failed",
+					})
+				}
+			}()
+		},
+	}
+	h.RegisterEdge(cam, edge)
+
+	tlJob, err := mgr.startTimelapseJob(cam, "busy-fallback.3mf", "layer", 30, 24, false, false)
+	if err != nil {
+		t.Fatalf("start busy-fallback job: %v", err)
+	}
+	tr.rtspCalls.Store(0)
+	mgr.captureTimelapseForJob(ctx, cam, tlJob.id, 3)
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if stCur := mgr.ActiveTimelapse(cam.ID); stCur != nil && stCur.FrameCount == 1 && stCur.LastLayer == 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	stCur := mgr.ActiveTimelapse(cam.ID)
+	if stCur == nil || stCur.FrameCount != 1 || stCur.LastLayer != 3 {
+		t.Fatalf("expected busy_streaming fallback to stage 1 RTSP frame at layer 3, got %+v", stCur)
+	}
+	if tr.rtspCalls.Load() != 1 {
+		t.Fatalf("expected 1 RTSP extraction on busy_streaming fallback, got %d", tr.rtspCalls.Load())
+	}
+
+	// Non-busy error cleans up pendingTLByReqID without calling RTSP.
+	replyMode.Store(1)
+	mgr.captureTimelapseForJob(ctx, cam, tlJob.id, 4)
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mgr.mu.Lock()
+		n := len(mgr.pendingTLByReqID)
+		mgr.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mgr.mu.Lock()
+	pendingLeft := len(mgr.pendingTLByReqID)
+	pendingTokLeft := len(mgr.pendingTLByToken)
+	mgr.mu.Unlock()
+	if pendingLeft != 0 || pendingTokLeft != 0 {
+		t.Fatalf("expected pending TL maps cleaned up after error, got req=%d tok=%d", pendingLeft, pendingTokLeft)
+	}
+	if tr.rtspCalls.Load() != 1 {
+		t.Fatalf("expected no RTSP fallback on non-busy error, got rtspCalls=%d", tr.rtspCalls.Load())
+	}
+	reqMu.Lock()
+	if len(sentReqIDs) != 2 || sentReqIDs[0] == "" || sentReqIDs[1] == "" {
+		t.Fatalf("expected non-empty request IDs on capture_frame commands, got %v", sentReqIDs)
+	}
+	reqMu.Unlock()
+}
+
+type blockingRTSPTranscoder struct {
+	fakeTranscoder
+	started  chan struct{}
+	canceled chan struct{}
+	release  chan struct{}
+}
+
+func (b *blockingRTSPTranscoder) ExtractRTSPFrame(ctx context.Context, _ string) ([]byte, error) {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-b.release:
+		return []byte("released-jpeg"), nil
+	case <-ctx.Done():
+		select {
+		case b.canceled <- struct{}{}:
+		default:
+		}
+		return nil, ctx.Err()
+	}
+}
+
+func TestShutdownDrainAndCancellationForSnapshotsUploadsAndPrintEventRTSP(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	// 1. CaptureSnapshot (active RTSP): Shutdown waits for drain and cancels when drain budget expires.
+	t.Run("CaptureSnapshot shutdown cancel", func(t *testing.T) {
+		tr := &blockingRTSPTranscoder{
+			started:  make(chan struct{}, 1),
+			canceled: make(chan struct{}, 1),
+			release:  make(chan struct{}),
+		}
+		mgr, st, _, h, _ := newTestMediaEnv(t, tr)
+		cam, err := st.CreateCamera(ctx, "Snap Shut", "snap-shut", "h-ss")
+		if err != nil {
+			t.Fatalf("CreateCamera: %v", err)
+		}
+		sessID := h.RegisterEdge(cam, &mockEdgeSender{})
+		liveEnv, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{Status: protocol.StreamStatusLive})
+		h.HandleEdgeEnvelope(cam.ID, sessID, liveEnv)
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, snapErr := mgr.CaptureSnapshot(context.Background(), cam)
+			errCh <- snapErr
+		}()
+		select {
+		case <-tr.started:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for CaptureSnapshot RTSP extract")
+		}
+
+		shutCtx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer cancel()
+		if err := mgr.Shutdown(shutCtx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Shutdown = %v, want DeadlineExceeded", err)
+		}
+		select {
+		case <-tr.canceled:
+		case <-time.After(time.Second):
+			t.Fatal("expected CaptureSnapshot RTSP extract canceled on Shutdown timeout")
+		}
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("CaptureSnapshot err = %v, want context.Canceled", err)
+		}
+	})
+
+	// 2. HandleUploadedFrame: Shutdown drains an in-flight upload cleanly before returning.
+	t.Run("HandleUploadedFrame shutdown drain", func(t *testing.T) {
+		tr := &fakeTranscoder{}
+		mgr, st, ms, _, _ := newTestMediaEnv(t, tr)
+		cam, err := st.CreateCamera(ctx, "Up Shut", "up-shut", "h-us")
+		if err != nil {
+			t.Fatalf("CreateCamera: %v", err)
+		}
+		bp := &blockingPutMediaStore{
+			MediaStore: ms,
+			putStarted: make(chan struct{}, 1),
+			allowPut:   make(chan struct{}),
+		}
+		mgr.mediaStore = bp
+
+		tokStr := mgr.tokens.MintUploadToken(cam.ID, "snapshot", "", 0, time.Minute)
+		tok, ok := mgr.tokens.ConsumeUploadToken(tokStr)
+		if !ok {
+			t.Fatal("ConsumeUploadToken failed")
+		}
+
+		upErrCh := make(chan error, 1)
+		go func() {
+			_, uErr := mgr.HandleUploadedFrame(context.Background(), tokStr, tok, []byte("jpeg-data"))
+			upErrCh <- uErr
+		}()
+		select {
+		case <-bp.putStarted:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for HandleUploadedFrame Put")
+		}
+
+		shutDone := make(chan error, 1)
+		go func() {
+			sCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			shutDone <- mgr.Shutdown(sCtx)
+		}()
+		time.Sleep(30 * time.Millisecond)
+		select {
+		case err := <-shutDone:
+			t.Fatalf("Shutdown returned early before HandleUploadedFrame finished: %v", err)
+		default:
+		}
+
+		close(bp.allowPut)
+		if err := <-shutDone; err != nil {
+			t.Fatalf("Shutdown failed: %v", err)
+		}
+		if err := <-upErrCh; err != nil {
+			t.Fatalf("HandleUploadedFrame failed during drain: %v", err)
+		}
+	})
+
+	// 3. HandlePrintEvent RTSP extraction: Shutdown cancels in-flight LayerAdvanced RTSP extract cleanly.
+	t.Run("HandlePrintEvent RTSP shutdown cancel", func(t *testing.T) {
+		tr := &blockingRTSPTranscoder{
+			started:  make(chan struct{}, 1),
+			canceled: make(chan struct{}, 1),
+			release:  make(chan struct{}),
+		}
+		mgr, st, _, h, _ := newTestMediaEnv(t, tr)
+		cam, err := st.CreateCamera(ctx, "PE Shut", "pe-shut", "h-ps")
+		if err != nil {
+			t.Fatalf("CreateCamera: %v", err)
+		}
+		cam.TimelapseConfig = protocol.TimelapseConfig{
+			Enabled:     true,
+			TriggerMode: "layer",
+			IntervalSec: 30,
+			OutputFPS:   24,
+		}
+		_ = st.UpdateCamera(ctx, cam)
+
+		sessID := h.RegisterEdge(cam, &mockEdgeSender{})
+		liveEnv, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{Status: protocol.StreamStatusLive})
+		h.HandleEdgeEnvelope(cam.ID, sessID, liveEnv)
+
+		doneCh := make(chan struct{})
+		go func() {
+			defer close(doneCh)
+			mgr.HandlePrintEvent(context.Background(), hub.PrintEvent{
+				Kind:   hub.LayerAdvanced,
+				Camera: cam,
+				State:  protocol.PrinterState{GCodeState: "RUNNING", SubtaskName: "shut.3mf", LayerNum: 1},
+			})
+		}()
+		select {
+		case <-tr.started:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for HandlePrintEvent RTSP extract")
+		}
+
+		shutCtx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer cancel()
+		if err := mgr.Shutdown(shutCtx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Shutdown = %v, want DeadlineExceeded", err)
+		}
+		select {
+		case <-tr.canceled:
+		case <-time.After(time.Second):
+			t.Fatal("expected HandlePrintEvent RTSP extract canceled on Shutdown timeout")
+		}
+		select {
+		case <-doneCh:
+		case <-time.After(time.Second):
+			t.Fatal("HandlePrintEvent did not exit after Shutdown cancellation")
+		}
+	})
 }

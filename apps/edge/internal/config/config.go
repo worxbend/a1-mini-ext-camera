@@ -73,10 +73,22 @@ func LoadFile(path string) (Config, error) {
 		cfg.Printer.AccessCode = envCode
 	}
 
+	cfg.Normalize()
+
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+// Normalize trims surrounding whitespace from canonical configuration fields so
+// validated values match runtime values.
+func (c *Config) Normalize() {
+	c.Backend.URL = strings.TrimSpace(c.Backend.URL)
+	c.Backend.Token = strings.TrimSpace(c.Backend.Token)
+	c.Printer.Host = strings.TrimSpace(c.Printer.Host)
+	c.Printer.AccessCode = strings.TrimSpace(c.Printer.AccessCode)
+	c.Printer.TLSSHA256 = strings.TrimSpace(c.Printer.TLSSHA256)
 }
 
 // Default returns safe defaults tuned for a passively cooled Pi Zero 2 W.
@@ -110,6 +122,9 @@ func (c Config) Validate() error {
 	u, err := url.Parse(strings.TrimSpace(c.Backend.URL))
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 		return fmt.Errorf("backend.url must be a valid http(s) URL, got %q", c.Backend.URL)
+	}
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return fmt.Errorf("backend.url must not contain userinfo, query, or fragment")
 	}
 	if strings.TrimSpace(c.Backend.Token) == "" {
 		return fmt.Errorf("backend.token (or A1CAM_EDGE_TOKEN) must not be empty")

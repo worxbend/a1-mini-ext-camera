@@ -46,12 +46,14 @@ type Manager struct {
 	workCtx    context.Context
 	workCancel context.CancelFunc
 
-	mu             sync.Mutex
-	activeJobs     map[string]*timelapseJob // cameraID -> active timelapse job
-	pendingByToken map[string]*pendingSnap  // uploadToken -> pending snapshot
-	pendingByReqID map[string]*pendingSnap  // requestID -> pending snapshot
-	uploadingFiles map[string]bool
-	shuttingDown   bool
+	mu               sync.Mutex
+	activeJobs       map[string]*timelapseJob   // cameraID -> active timelapse job
+	pendingByToken   map[string]*pendingSnap    // uploadToken -> pending snapshot
+	pendingByReqID   map[string]*pendingSnap    // requestID -> pending snapshot
+	pendingTLByToken map[string]*pendingTLFrame // uploadToken -> pending idle timelapse capture
+	pendingTLByReqID map[string]*pendingTLFrame // requestID -> pending idle timelapse capture
+	uploadingFiles   map[string]bool
+	shuttingDown     bool
 
 	quotaMu sync.Mutex
 	wg      sync.WaitGroup
@@ -115,6 +117,8 @@ func NewManager(opts Options) *Manager {
 		activeJobs:       make(map[string]*timelapseJob),
 		pendingByToken:   make(map[string]*pendingSnap),
 		pendingByReqID:   make(map[string]*pendingSnap),
+		pendingTLByToken: make(map[string]*pendingTLFrame),
+		pendingTLByReqID: make(map[string]*pendingTLFrame),
 		uploadingFiles:   make(map[string]bool),
 	}
 }

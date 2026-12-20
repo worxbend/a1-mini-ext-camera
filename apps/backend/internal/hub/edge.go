@@ -109,7 +109,6 @@ func (h *Hub) detachEdgeLocked(liveCam store.Camera, cs *cameraState) {
 	cs.statusDetail = ""
 	cs.startRequestID = ""
 	cs.awaitingStartAck = false
-	cs.recording = false
 	if cs.lastKnownPrinter != nil {
 		cs.disconnectedSinceLastKnown = true
 	}
@@ -256,7 +255,11 @@ func (h *Hub) HandleEdgeEnvelope(camID, sessID string, env protocol.Envelope) {
 			return
 		}
 		cs.status = st.Status
-		cs.statusDetail = st.Detail
+		if st.Status == protocol.StreamStatusError {
+			cs.statusDetail = st.Detail
+		} else {
+			cs.statusDetail = ""
+		}
 		cs.updatedAt = now
 		switch st.Status {
 		case protocol.StreamStatusStarting:
@@ -266,6 +269,9 @@ func (h *Hub) HandleEdgeEnvelope(camID, sessID string, env protocol.Envelope) {
 			cs.startRequestID = ""
 			cancelTimer(&cs.retryTimer, &cs.retryGen)
 			cs.retryAttempt = 0
+			if !h.isStreamDemandedLocked(cs) && cs.idleTimer == nil {
+				h.scheduleIdleStopLocked(cs.edge.camera, cs)
+			}
 		case protocol.StreamStatusIdle:
 			cs.awaitingStartAck = false
 			cs.startRequestID = ""

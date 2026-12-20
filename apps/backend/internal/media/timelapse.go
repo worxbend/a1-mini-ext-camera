@@ -219,14 +219,51 @@ func (m *Manager) HandlePrintEvent(ctx context.Context, ev hub.PrintEvent) {
 		if hasActive {
 			if existingTriggerMode == "layer" || existingTriggerMode == "both" {
 				m.captureTimelapseForJob(ctx, cam, existingJobID, ev.State.LayerNum)
+			} else if existingTriggerMode == "interval" && ev.State.LayerNum > 0 {
+				var updated *protocol.TimelapseStatus
+				m.mu.Lock()
+				if cur, ok := m.activeJobs[cam.ID]; ok && cur.id == existingJobID && ev.State.LayerNum > cur.lastLayer {
+					cur.lastLayer = ev.State.LayerNum
+					st := cur.statusSnapshot()
+					updated = &st
+				}
+				m.mu.Unlock()
+				if updated != nil {
+					m.broadcastTimelapseStatus(*updated)
+				}
 			}
 			return
 		}
 		if !cam.TimelapseConfig.Enabled {
 			return
 		}
-		mode := cam.TimelapseConfig.Normalize().TriggerMode
-		if mode == "interval" {
+		cfg := cam.TimelapseConfig.Normalize()
+		if cfg.TriggerMode == "interval" {
+			job, err := m.startTimelapseJob(
+				cam,
+				ev.State.SubtaskName,
+				cfg.TriggerMode,
+				cfg.IntervalSec,
+				cfg.OutputFPS,
+				false,
+				false,
+			)
+			if err != nil || job == nil {
+				return
+			}
+			if ev.State.LayerNum > 0 {
+				var updated *protocol.TimelapseStatus
+				m.mu.Lock()
+				if cur, ok := m.activeJobs[cam.ID]; ok && cur == job && ev.State.LayerNum > cur.lastLayer {
+					cur.lastLayer = ev.State.LayerNum
+					st := cur.statusSnapshot()
+					updated = &st
+				}
+				m.mu.Unlock()
+				if updated != nil {
+					m.broadcastTimelapseStatus(*updated)
+				}
+			}
 			return
 		}
 		m.captureTimelapseTick(ctx, cam, ev.State.SubtaskName, ev.State.LayerNum)
@@ -372,10 +409,31 @@ func (m *Manager) startTimelapseJob(cam store.Camera, subtask, triggerMode strin
 			superseded.cancel()
 		}
 		superseded.writeMu.Lock()
-		_ = os.RemoveAll(superseded.framesDir)
+		oldFrames := superseded.frameCount
+		oldDir := superseded.framesDir
+		oldTitle := superseded.title
+		oldFPS := superseded.outputFPS
+		oldCam := superseded.camera
 		superseded.writeMu.Unlock()
-		if claimedSuperseded {
-			m.releaseUpload(superseded.framesDir)
+
+		canAssemble := false
+		if claimedSuperseded && oldFrames >= 2 {
+			m.mu.Lock()
+			if !m.shuttingDown {
+				m.wg.Add(1)
+				canAssemble = true
+			}
+			m.mu.Unlock()
+		}
+		if canAssemble {
+			go func() {
+				defer m.wg.Done()
+				defer m.releaseUpload(oldDir)
+				_, _ = m.assembleAndStoreTimelapse(m.workCtx, oldCam, oldDir, oldTitle, "superseded", oldFrames, oldFPS)
+			}()
+		} else if claimedSuperseded {
+			_ = os.RemoveAll(oldDir)
+			m.releaseUpload(oldDir)
 		}
 	}
 
@@ -450,9 +508,17 @@ func (m *Manager) captureTimelapseForJob(ctx context.Context, cam store.Camera, 
 	if !m.hub.IsOnline(cam.ID) {
 		return
 	}
+	if !m.beginWork() {
+		return
+	}
+	defer m.wg.Done()
+
+	workCtx, cancelWork := m.bindWorkContext(ctx)
+	defer cancelWork()
+
 	// Single-CSI-owner rule: extract on OCI if streaming, capture on Pi if idle.
 	if m.hub.IsStreaming(cam.ID) {
-		jpegBytes, err := m.transcoder.ExtractRTSPFrame(ctx, m.internalRTSPURL(cam.StreamPath()))
+		jpegBytes, err := m.transcoder.ExtractRTSPFrame(workCtx, m.internalRTSPURL(cam.StreamPath()))
 		if err != nil {
 			m.logger.Warn("active-stream timelapse frame extract failed", "camera", cam.Slug, "error", err)
 			return
@@ -464,13 +530,41 @@ func (m *Manager) captureTimelapseForJob(ctx context.Context, cam store.Camera, 
 	}
 
 	tok := m.tokens.MintUploadToken(cam.ID, "timelapse", jobID, layerNum, 30*time.Second)
-	_ = m.hub.SendCommand(cam.ID, protocol.TypeCaptureFrame, protocol.CaptureFrameCommand{
+	requestID := uuid.NewString()
+	pt := m.registerPendingTLFrame(tok, requestID, cam.ID, jobID, layerNum)
+	if err := m.hub.SendCommandWithID(cam.ID, protocol.TypeCaptureFrame, requestID, protocol.CaptureFrameCommand{
 		Reason:      "timelapse",
 		PrintJobID:  jobID,
 		LayerNum:    layerNum,
 		Controls:    cam.Controls,
 		UploadToken: tok,
-	})
+	}); err != nil {
+		m.removePendingTLFrame(pt)
+	}
+}
+
+func (m *Manager) fallbackTimelapseFrameFromRTSP(ctx context.Context, cameraID, jobID string, layerNum int) {
+	m.mu.Lock()
+	job, ok := m.activeJobs[cameraID]
+	if !ok || (jobID != "" && job.id != jobID) {
+		m.mu.Unlock()
+		return
+	}
+	cam := job.camera
+	m.mu.Unlock()
+
+	if refreshed, err := m.store.GetCamera(ctx, cameraID); err == nil {
+		cam = refreshed
+	}
+
+	jpegBytes, err := m.transcoder.ExtractRTSPFrame(ctx, m.internalRTSPURL(cam.StreamPath()))
+	if err != nil {
+		m.logger.Warn("busy_streaming timelapse RTSP fallback failed", "camera", cam.Slug, "error", err)
+		return
+	}
+	if err := m.stageTimelapseFrame(cam, jobID, layerNum, jpegBytes); err != nil {
+		m.logger.Warn("stage busy_streaming fallback timelapse frame failed", "camera", cam.Slug, "error", err)
+	}
 }
 
 func (m *Manager) stageTimelapseFrame(cam store.Camera, jobID string, layerNum int, jpegBytes []byte) error {

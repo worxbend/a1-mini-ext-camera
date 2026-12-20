@@ -3,14 +3,19 @@ package storage
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -1005,4 +1010,77 @@ func TestOCIStoreMultipartGuardsRetryClassificationAndRangeEdgeCases(t *testing.
 			t.Fatalf("invalid ByteRange made %d OCI API calls, want 0", fake.getCalls-callsBefore)
 		}
 	})
+}
+
+func TestNewOCIStoreRegionOverrideRetryPolicyAndExpectContinueTimeout(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate ephemeral RSA key: %v", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	})
+	keyPath := filepath.Join(tmpDir, "oci_api_key.pem")
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		t.Fatalf("write ephemeral key: %v", err)
+	}
+
+	const (
+		configRegion   = "us-ashburn-1"
+		overrideRegion = "eu-frankfurt-1"
+	)
+	ociConfig := fmt.Sprintf(`[DEFAULT]
+user=ocid1.user.oc1..exampletestuser
+fingerprint=00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff
+tenancy=ocid1.tenancy.oc1..exampletesttenancy
+region=%s
+key_file=%s
+`, configRegion, keyPath)
+	cfgPath := filepath.Join(tmpDir, "config")
+	if err := os.WriteFile(cfgPath, []byte(ociConfig), 0o600); err != nil {
+		t.Fatalf("write temp OCI config: %v", err)
+	}
+
+	store, err := NewOCIStore(config.StorageConfig{
+		Driver:        "oci",
+		OCIAuthMode:   config.OCIAuthAPIKey,
+		OCIConfigPath: cfgPath,
+		OCIProfile:    "DEFAULT",
+		OCINamespace:  "test-ns",
+		OCIBucket:     "test-bucket",
+		OCIRegion:     overrideRegion,
+	})
+	if err != nil {
+		t.Fatalf("NewOCIStore failed: %v", err)
+	}
+
+	client, ok := store.client.(objectstorage.ObjectStorageClient)
+	if !ok {
+		t.Fatalf("expected objectstorage.ObjectStorageClient, got %T", store.client)
+	}
+	if !strings.Contains(client.Host, overrideRegion) || strings.Contains(client.Host, configRegion) {
+		t.Fatalf("client.Host = %q, want region %q (not %q)", client.Host, overrideRegion, configRegion)
+	}
+	rp := client.RetryPolicy()
+	if rp == nil {
+		t.Fatal("expected non-nil client RetryPolicy")
+	}
+	if rp.MaximumNumberAttempts != 1 {
+		t.Fatalf("client.RetryPolicy().MaximumNumberAttempts = %d, want 1", rp.MaximumNumberAttempts)
+	}
+	httpClient, ok := client.HTTPClient.(*http.Client)
+	if !ok {
+		t.Fatalf("expected *http.Client, got %T", client.HTTPClient)
+	}
+	transport, ok := httpClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", httpClient.Transport)
+	}
+	if transport.ExpectContinueTimeout <= 0 {
+		t.Fatalf("transport.ExpectContinueTimeout = %v, want > 0", transport.ExpectContinueTimeout)
+	}
 }

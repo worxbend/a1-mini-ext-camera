@@ -851,3 +851,176 @@ func TestSSRFSDialContextDNSValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestAlertRuleAsyncThresholdEqualityDeliveryTimeoutAndMergeEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "edge-cases.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	eng := NewEngine(st, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		_ = eng.Shutdown(shutCtx)
+	}()
+
+	// 1. FireRuleAsync suppressed on disabled rule and returns store.ErrNotFound for unknown rule key.
+	rule, err := st.GetAlertRule(ctx, string(protocol.AlertRulePrintStarted))
+	if err != nil {
+		t.Fatalf("GetAlertRule: %v", err)
+	}
+	rule.Enabled = false
+	if _, err := st.UpdateAlertRule(ctx, rule); err != nil {
+		t.Fatalf("UpdateAlertRule: %v", err)
+	}
+	if fired, err := eng.FireRuleAsync(ctx, "", protocol.AlertRulePrintStarted, "dis:1", "disabled"); err != nil || fired {
+		t.Fatalf("disabled FireRuleAsync: fired=%v err=%v", fired, err)
+	}
+	if fired, err := eng.FireRuleAsync(ctx, "", protocol.AlertRuleKey("nonexistent_rule"), "unk:1", "unknown"); !errors.Is(err, store.ErrNotFound) || fired {
+		t.Fatalf("unknown FireRuleAsync: fired=%v err=%v, want store.ErrNotFound", fired, err)
+	}
+
+	// 2. FireThresholdRuleAsync fires at exact threshold equality (72.0 / 90.0) and suppresses when ThresholdValue == nil.
+	if fired, err := eng.FireThresholdRuleAsync(ctx, "", protocol.AlertRulePiOverheat, "eq-oh", 72.0, "exact 72.0"); err != nil || !fired {
+		t.Fatalf("exact 72.0 threshold: fired=%v err=%v, want true nil", fired, err)
+	}
+	if fired, err := eng.FireThresholdRuleAsync(ctx, "", protocol.AlertRuleQuotaWarn, "eq-qw", 90.0, "exact 90.0"); err != nil || !fired {
+		t.Fatalf("exact 90.0 threshold: fired=%v err=%v, want true nil", fired, err)
+	}
+	if fired, err := eng.FireThresholdRuleAsync(ctx, "", protocol.AlertRulePrintFinished, "nil-thresh", 100.0, "non-threshold rule"); err != nil || fired {
+		t.Fatalf("non-threshold rule (ThresholdValue==nil): fired=%v err=%v, want false nil", fired, err)
+	}
+
+	// 3. deliverAll and SendTest enforce short e.deliveryTimeout against a stalled server
+	// without leaking secrets or blocking sibling channels.
+	var siblingHits atomic.Int32
+	stopSrv := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/bot"):
+			// Stalled Telegram endpoint; waits until client cancels or test ends.
+			select {
+			case <-r.Context().Done():
+			case <-stopSrv:
+			}
+		case r.URL.Path == "/sibling":
+			siblingHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer func() {
+		close(stopSrv)
+		srv.CloseClientConnections()
+		srv.Close()
+	}()
+
+	botSecret := "555555:STALLED_BOT_SECRET_XYZ"
+	stalledCfg, _ := json.Marshal(TelegramConfig{
+		BotToken:   botSecret,
+		ChatID:     "42",
+		APIBaseURL: srv.URL,
+	})
+	stalledCh, err := st.CreateAlertChannel(ctx, store.AlertChannel{
+		Kind: "telegram", Name: "Stalled TG", ConfigJSON: string(stalledCfg), Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateAlertChannel stalled: %v", err)
+	}
+	sibCfg, _ := json.Marshal(WebhookConfig{URL: srv.URL + "/sibling"})
+	if _, err := st.CreateAlertChannel(ctx, store.AlertChannel{
+		Kind: "webhook", Name: "Fast Sibling", ConfigJSON: string(sibCfg), Enabled: true,
+	}); err != nil {
+		t.Fatalf("CreateAlertChannel sibling: %v", err)
+	}
+
+	eng.SetHTTPClient(srv.Client())
+	eng.deliveryTimeout = 60 * time.Millisecond
+
+	// SendTest enforces short deliveryTimeout and never leaks Telegram bot token.
+	start := time.Now()
+	testErr := eng.SendTest(ctx, stalledCh.ID)
+	elapsed := time.Since(start)
+	if testErr == nil {
+		t.Fatal("expected SendTest to time out against stalled server")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("SendTest did not honor short deliveryTimeout: took %s", elapsed)
+	}
+	if strings.Contains(testErr.Error(), botSecret) {
+		t.Fatalf("SendTest timeout error leaked Telegram bot token: %v", testErr)
+	}
+
+	// deliverAll enforces deliveryTimeout on stalled channel while still delivering to sibling channel.
+	start = time.Now()
+	fired, fireErr := eng.Fire(ctx, "", "print_failed", "timeout-all", "stalled test", 0)
+	elapsed = time.Since(start)
+	if !fired {
+		t.Fatal("expected Fire to record event")
+	}
+	if fireErr == nil {
+		t.Fatal("expected Fire to report timeout error from stalled channel")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("deliverAll did not honor short deliveryTimeout: took %s", elapsed)
+	}
+	if strings.Contains(fireErr.Error(), botSecret) {
+		t.Fatalf("deliverAll error leaked Telegram bot token: %v", fireErr)
+	}
+	if siblingHits.Load() != 1 {
+		t.Fatalf("expected sibling channel delivered despite stalled peer, hits=%d", siblingHits.Load())
+	}
+
+	// 4. MergeChannelConfig edge cases: null/empty input, Telegram api_base_url clear/update, webhook HMAC secret rotation.
+	tgOrig := `{"bot_token":"123:ORIG_TOK","chat_id":"-1001","api_base_url":"https://proxy.example.com/"}`
+	for _, raw := range []json.RawMessage{nil, json.RawMessage(``), json.RawMessage(`   `), json.RawMessage(`null`)} {
+		merged, err := MergeChannelConfig("telegram", tgOrig, raw)
+		if err != nil {
+			t.Fatalf("MergeChannelConfig(%q) failed: %v", string(raw), err)
+		}
+		var tg TelegramConfig
+		_ = json.Unmarshal([]byte(merged), &tg)
+		if tg.BotToken != "123:ORIG_TOK" || tg.ChatID != "-1001" || tg.APIBaseURL != "https://proxy.example.com" {
+			t.Fatalf("MergeChannelConfig(%q) = %+v", string(raw), tg)
+		}
+	}
+
+	// Telegram api_base_url update & clear.
+	updatedTG, err := MergeChannelConfig("telegram", tgOrig, json.RawMessage(`{"api_base_url":"https://tg2.example.com/"}`))
+	if err != nil {
+		t.Fatalf("MergeChannelConfig telegram update api_base_url: %v", err)
+	}
+	var tgUp TelegramConfig
+	_ = json.Unmarshal([]byte(updatedTG), &tgUp)
+	if tgUp.APIBaseURL != "https://tg2.example.com" || tgUp.BotToken != "123:ORIG_TOK" {
+		t.Fatalf("unexpected updated telegram config: %+v", tgUp)
+	}
+	clearedTG, err := MergeChannelConfig("telegram", updatedTG, json.RawMessage(`{"api_base_url":""}`))
+	if err != nil {
+		t.Fatalf("MergeChannelConfig telegram clear api_base_url: %v", err)
+	}
+	var tgClr TelegramConfig
+	_ = json.Unmarshal([]byte(clearedTG), &tgClr)
+	if tgClr.APIBaseURL != "" || tgClr.BotToken != "123:ORIG_TOK" {
+		t.Fatalf("expected cleared api_base_url with preserved bot_token, got %+v", tgClr)
+	}
+
+	// Webhook HMAC secret rotation.
+	whOrig := `{"url":"https://hooks.example.com/a1","secret":"old-hmac-secret"}`
+	rotWH, err := MergeChannelConfig("webhook", whOrig, json.RawMessage(`{"secret":"new-rotated-hmac-secret"}`))
+	if err != nil {
+		t.Fatalf("MergeChannelConfig webhook rotate secret: %v", err)
+	}
+	var whRot WebhookConfig
+	_ = json.Unmarshal([]byte(rotWH), &whRot)
+	if whRot.URL != "https://hooks.example.com/a1" || whRot.Secret != "new-rotated-hmac-secret" {
+		t.Fatalf("expected rotated webhook secret, got %+v", whRot)
+	}
+}

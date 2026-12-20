@@ -338,6 +338,9 @@ describe("SolidJS v2 reactive stability & WebUI components", () => {
     expect(reqFs).toHaveBeenCalledTimes(1);
 
     expect(host.textContent).toContain("Pi 54.2°C");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "h", repeat: true, bubbles: true }));
+    flush();
+    expect(host.textContent).toContain("Pi 54.2°C");
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "h", bubbles: true }));
     flush();
     expect(host.textContent).not.toContain("Pi 54.2°C");
@@ -1422,7 +1425,7 @@ describe("SolidJS v2 reactive stability & WebUI components", () => {
     fieldA.dispatchEvent(new Event("input", { bubbles: true }));
     flush();
 
-    host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    nameInput.closest("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await flushMicrotasks();
     flush();
 
@@ -1512,5 +1515,290 @@ describe("SolidJS v2 reactive stability & WebUI components", () => {
     await flushMicrotasks();
     flush();
     expect(host.textContent).toContain("Updated Title");
+  });
+
+  it("closes manual timelapse bar across camera switches and offline transitions and captures snapshot slug before await", async () => {
+    vi.spyOn(api, "watchStart").mockResolvedValue({
+      viewer_id: "viewer-tl-close",
+      online: true,
+      stream_path: "cam_a1-mini",
+      playback_token: "tok-tl-close",
+      whep_url: "/whep/cam_a1-mini/whep",
+      hls_url: "/hls/cam_a1-mini/index.m3u8?token=tok-tl-close",
+      runtime: makeCamera().runtime,
+    });
+    vi.spyOn(api, "watchStop").mockResolvedValue(undefined);
+    vi.spyOn(playerMod, "attachStreamPlayer").mockReturnValue({
+      stop: vi.fn(),
+      updateCredentials: vi.fn(),
+    });
+
+    let resolveSnap!: (res: { item: MediaItem; file_url: string }) => void;
+    const snapSpy = vi.spyOn(api, "captureSnapshot").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSnap = resolve;
+        }),
+    );
+
+    const downloadedNames: string[] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      downloadedNames.push(this.download);
+    });
+
+    const cam1 = makeCamera({ id: "cam-1", slug: "cam-one", name: "Cam One" });
+    const cam2 = makeCamera({ id: "cam-2", slug: "cam-two", name: "Cam Two" });
+    const [store, setStore] = createStore<{ cameras: Camera[]; activeIdx: number }>({
+      cameras: [cam1, cam2],
+      activeIdx: 0,
+    });
+
+    dispose = render(
+      () => (
+        <VideoViewport
+          camera={store.cameras[store.activeIdx]}
+          onCameraUpdated={() => {}}
+          onOpenSettings={() => {}}
+          onToast={() => {}}
+        />
+      ),
+      host,
+    );
+
+    flush();
+    await flushMicrotasks();
+
+    // Open manual timelapse bar on cam-1
+    const startTlBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Start Timelapse")!;
+    startTlBtn.click();
+    flush();
+    expect(host.querySelector('[data-testid="manual-timelapse-bar"]')).not.toBeNull();
+
+    // Start a snapshot on cam-1, then switch to cam-2 while snapshot is in flight
+    const snapBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Snapshot")!;
+    snapBtn.click();
+    flush();
+    expect(snapSpy).toHaveBeenCalledWith("cam-1");
+
+    // Switching cameras closes the manual timelapse bar
+    setStore((s) => {
+      s.activeIdx = 1;
+    });
+    flush();
+    expect(host.querySelector('[data-testid="manual-timelapse-bar"]')).toBeNull();
+
+    // Snapshot resolves after switching to cam-2 -> download uses cam-one slug captured before await
+    resolveSnap({
+      item: {
+        id: "snap-99",
+        camera_id: "cam-1",
+        kind: "snapshot",
+        title: "Snap",
+        object_key: "snap-99.jpg",
+        content_type: "image/jpeg",
+        size_bytes: 512,
+        duration_sec: 0,
+        pinned: false,
+        created_at: "2026-01-01T00:00:00Z",
+      },
+      file_url: "/api/v1/media/snap-99/file",
+    });
+    await flushMicrotasks();
+    expect(downloadedNames).toEqual(["cam-one-snap-99.jpg"]);
+
+    // Reopen manual timelapse bar on cam-2, then transition cam-2 offline -> bar closes automatically
+    const startTlBtn2 = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Start Timelapse")!;
+    startTlBtn2.click();
+    flush();
+    expect(host.querySelector('[data-testid="manual-timelapse-bar"]')).not.toBeNull();
+
+    setStore((s) => {
+      s.cameras[1].runtime.online = false;
+    });
+    flush();
+    expect(host.querySelector('[data-testid="manual-timelapse-bar"]')).toBeNull();
+  });
+
+  it("validates RuleRow form submissions, toggles generic webhook clear_secret, and preserves/replaces Discord webhook URL in AlertsView", async () => {
+    const webhookChannel: AlertChannel = {
+      id: "ch-wh",
+      kind: "webhook",
+      name: "Ops Hook",
+      enabled: true,
+      config_summary: { webhook_host: "hooks.example.com", has_secret: true },
+      created_at: "2026-01-01T00:00:00Z",
+    };
+    const discordChannel: AlertChannel = {
+      id: "ch-dc",
+      kind: "discord",
+      name: "Discord Alerts",
+      enabled: true,
+      config_summary: { webhook_host: "discord.com", has_webhook_url: true },
+      created_at: "2026-01-01T00:01:00Z",
+    };
+    const overheatRule: AlertRule = {
+      rule_key: "pi_overheat",
+      enabled: true,
+      threshold_value: 75,
+      cooldown_sec: 900,
+      updated_at: "2026-01-01T00:00:00Z",
+    };
+    const failedRule: AlertRule = {
+      rule_key: "print_failed",
+      enabled: true,
+      cooldown_sec: 300,
+      updated_at: "2026-01-01T00:00:00Z",
+    };
+
+    vi.spyOn(api, "listAlertChannels").mockResolvedValue({ channels: [webhookChannel, discordChannel] });
+    vi.spyOn(api, "listAlertRules").mockResolvedValue({ rules: [overheatRule, failedRule] });
+    vi.spyOn(api, "listAlertEvents").mockResolvedValue({ events: [] });
+
+    let resolveRuleSave!: (res: { rule: AlertRule }) => void;
+    const updateRuleSpy = vi.spyOn(api, "updateAlertRule").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRuleSave = resolve;
+        }),
+    );
+    const updateChannelSpy = vi
+      .spyOn(api, "updateAlertChannel")
+      .mockImplementation(async (id, payload) => {
+        const base = id === "ch-wh" ? webhookChannel : discordChannel;
+        return {
+          channel: {
+            ...base,
+            name: payload.name ?? base.name,
+            config_summary:
+              id === "ch-wh" && payload.config && "clear_secret" in payload.config && payload.config.clear_secret
+                ? { ...base.config_summary, has_secret: false }
+                : base.config_summary,
+          },
+        };
+      });
+
+    const toasts: string[] = [];
+    dispose = render(() => <AlertsView onToast={(m) => toasts.push(m)} />, host);
+    flush();
+    await flushMicrotasks();
+    flush();
+
+    // RuleRow renders as a <form> with required threshold/cooldown inputs and submit button
+    const thresholdInput = host.querySelector<HTMLInputElement>('input[aria-label="Pi Overheat threshold"]')!;
+    const cooldownInput = host.querySelector<HTMLInputElement>('input[aria-label="Pi Overheat cooldown"]')!;
+    const ruleForm = thresholdInput.closest("form")!;
+    const ruleSubmitBtn = ruleForm.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    expect(ruleForm).not.toBeNull();
+    expect(ruleSubmitBtn).not.toBeNull();
+    expect(thresholdInput.required).toBe(true);
+    expect(cooldownInput.required).toBe(true);
+
+    // Blank threshold is rejected with a toast instead of silently omitting threshold_value
+    thresholdInput.value = "";
+    thresholdInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    ruleForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await flushMicrotasks();
+    expect(updateRuleSpy).not.toHaveBeenCalled();
+    expect(toasts.at(-1)).toContain("threshold");
+
+    // Out-of-bounds threshold is rejected with a toast
+    thresholdInput.value = "120";
+    thresholdInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    ruleForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await flushMicrotasks();
+    expect(updateRuleSpy).not.toHaveBeenCalled();
+    expect(toasts.at(-1)).toContain("between 40°C and 100°C");
+
+    // Valid threshold submits once and saving() guard blocks concurrent duplicate submits
+    thresholdInput.value = "80";
+    thresholdInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    ruleForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    ruleForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    flush();
+    expect(updateRuleSpy).toHaveBeenCalledTimes(1);
+    expect(updateRuleSpy).toHaveBeenCalledWith("pi_overheat", {
+      enabled: true,
+      threshold_value: 80,
+      cooldown_sec: 900,
+    });
+
+    resolveRuleSave({ rule: { ...overheatRule, threshold_value: 80 } });
+    await flushMicrotasks();
+    flush();
+
+    // Generic webhook: toggling clear_secret clears and disables secret input and PATCHes { clear_secret: true }
+    const editBtns = Array.from(host.querySelectorAll("button")).filter((b) => b.textContent === "Edit");
+    expect(editBtns).toHaveLength(2);
+    editBtns[0]!.click();
+    flush();
+
+    const whSecretInput = host.querySelector<HTMLInputElement>('input[aria-label="Edit channel secret"]')!;
+    whSecretInput.value = "new-hmac-secret";
+    whSecretInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+
+    const clearSecretCheckbox = Array.from(host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')).find(
+      (cb) => cb.closest("label")?.textContent?.includes("Clear stored HMAC secret"),
+    )!;
+    expect(clearSecretCheckbox).toBeDefined();
+    clearSecretCheckbox.checked = true;
+    clearSecretCheckbox.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    expect(whSecretInput.disabled).toBe(true);
+    expect(whSecretInput.value).toBe("");
+
+    const saveWhBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Save Changes")!;
+    saveWhBtn.click();
+    await flushMicrotasks();
+    flush();
+
+    expect(updateChannelSpy).toHaveBeenCalledWith("ch-wh", {
+      name: "Ops Hook",
+      config: { clear_secret: true },
+    });
+
+    // Discord: saving name change with blank secret preserves masked webhook URL (omits config)
+    const editBtnsAfterWh = Array.from(host.querySelectorAll("button")).filter((b) => b.textContent === "Edit");
+    editBtnsAfterWh[1]!.click();
+    flush();
+
+    const dcNameInput = host.querySelector<HTMLInputElement>('input[aria-label="Edit channel name"]')!;
+    dcNameInput.value = "Discord Ops";
+    dcNameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+
+    const saveDcBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Save Changes")!;
+    saveDcBtn.click();
+    await flushMicrotasks();
+    flush();
+
+    expect(updateChannelSpy).toHaveBeenLastCalledWith("ch-dc", {
+      name: "Discord Ops",
+    });
+
+    // Discord: entering a new webhook URL sends config.webhook_url replacement
+    const editBtnsAfterDc = Array.from(host.querySelectorAll("button")).filter((b) => b.textContent === "Edit");
+    editBtnsAfterDc[1]!.click();
+    flush();
+
+    const dcSecretInput = host.querySelector<HTMLInputElement>('input[aria-label="Edit channel secret"]')!;
+    expect(dcSecretInput.type).toBe("password");
+    dcSecretInput.value = "https://discord.com/api/webhooks/42/replacement-token";
+    dcSecretInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+
+    const saveDcBtn2 = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Save Changes")!;
+    saveDcBtn2.click();
+    await flushMicrotasks();
+    flush();
+
+    expect(updateChannelSpy).toHaveBeenLastCalledWith("ch-dc", {
+      name: "Discord Ops",
+      config: { webhook_url: "https://discord.com/api/webhooks/42/replacement-token" },
+    });
   });
 });

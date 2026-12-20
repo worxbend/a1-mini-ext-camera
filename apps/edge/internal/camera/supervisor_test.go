@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1025,5 +1026,308 @@ func TestSupervisorCheckLivenessPreservesMonotonicClockAndUnlockClears(t *testin
 	clockMu.Unlock()
 	if err := sup.CheckLiveness(); err == nil {
 		t.Fatal("expected CheckLiveness error when monotonic duration exceeds stillTimeout + 5s")
+	}
+}
+
+func TestStartAndStopStreamWaitForBlockingTerminalCallbackInOrder(t *testing.T) {
+	t.Parallel()
+
+	t.Run("StartStream waits for outgoing terminal Error callback", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		// First invocation fails quickly to trigger terminal Error; second stays alive.
+		countFile := filepath.Join(dir, "ff.count")
+		vidBin := writeScript(t, dir, "vid.sh", `sleep 30`)
+		ffBin := writeScript(t, dir, "ff.sh", fmt.Sprintf(`
+if [ ! -f %q ]; then
+  touch %q
+  echo "simulated srt reject" >&2
+  exit 1
+fi
+sleep 30
+`, countFile, countFile))
+
+		sup := NewSupervisor(vidBin, "rpicam-still", ffBin, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		sup.gracePeriod = 60 * time.Millisecond
+		sup.liveConfirmDelay = 80 * time.Millisecond
+
+		var evMu sync.Mutex
+		var events []string
+		record := func(ev string) {
+			evMu.Lock()
+			events = append(events, ev)
+			evMu.Unlock()
+		}
+
+		errEntered := make(chan struct{})
+		releaseErr := make(chan struct{})
+		var sawStreamingInErr, sawActiveCmdInErr atomic.Bool
+
+		onState1 := func(st protocol.StreamStatus, _ string) {
+			switch st {
+			case protocol.StreamStatusStarting:
+				record("p1:starting")
+			case protocol.StreamStatusError:
+				sawStreamingInErr.Store(sup.IsStreaming())
+				_, active := sup.ActiveCommand()
+				sawActiveCmdInErr.Store(active)
+				record("p1:error:enter")
+				close(errEntered)
+				<-releaseErr
+				record("p1:error:exit")
+			default:
+				record("p1:" + string(st))
+			}
+		}
+
+		ctx := context.Background()
+		if err := sup.StartStream(ctx, validStreamCmd("1080p15"), onState1); err != nil {
+			t.Fatalf("first StartStream failed: %v", err)
+		}
+
+		select {
+		case <-errEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for p1 terminal Error callback")
+		}
+
+		if sawStreamingInErr.Load() {
+			close(releaseErr)
+			t.Fatal("expected IsStreaming() == false inside terminal Error callback")
+		}
+		if sawActiveCmdInErr.Load() {
+			close(releaseErr)
+			t.Fatal("expected ActiveCommand() == false inside terminal Error callback")
+		}
+
+		p2Live := make(chan struct{}, 1)
+		start2Done := make(chan error, 1)
+		go func() {
+			start2Done <- sup.StartStream(ctx, validStreamCmd("720p24"), func(st protocol.StreamStatus, _ string) {
+				record("p2:" + string(st))
+				if st == protocol.StreamStatusLive {
+					select {
+					case p2Live <- struct{}{}:
+					default:
+					}
+				}
+			})
+		}()
+
+		// StartStream MUST block while p1's terminal Error callback is still executing.
+		select {
+		case err := <-start2Done:
+			close(releaseErr)
+			t.Fatalf("StartStream returned prematurely (err=%v) while outgoing terminal callback was blocked", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		evMu.Lock()
+		for _, ev := range events {
+			if strings.HasPrefix(ev, "p2:") {
+				evMu.Unlock()
+				close(releaseErr)
+				t.Fatalf("p2 emitted %q before p1 terminal callback finished (events=%v)", ev, events)
+			}
+		}
+		evMu.Unlock()
+
+		close(releaseErr)
+
+		select {
+		case err := <-start2Done:
+			if err != nil {
+				t.Fatalf("second StartStream failed: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("second StartStream did not return after terminal callback unblocked")
+		}
+
+		select {
+		case <-p2Live:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for p2 StreamStatusLive")
+		}
+
+		sup.StopStream()
+
+		evMu.Lock()
+		defer evMu.Unlock()
+		want := []string{
+			"p1:starting",
+			"p1:error:enter",
+			"p1:error:exit",
+			"p2:starting",
+			"p2:live",
+			"p2:idle",
+		}
+		if !slices.Equal(events, want) {
+			t.Fatalf("event sequence = %v, want %v", events, want)
+		}
+	})
+
+	t.Run("StopStream waits for outgoing terminal Idle callback", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		vidBin := writeScript(t, dir, "vid.sh", `sleep 30`)
+		ffBin := writeScript(t, dir, "ff.sh", `sleep 30`)
+
+		sup := NewSupervisor(vidBin, "rpicam-still", ffBin, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		sup.gracePeriod = 60 * time.Millisecond
+		sup.liveConfirmDelay = 60 * time.Millisecond
+
+		liveCh := make(chan struct{}, 1)
+		idleEntered := make(chan struct{})
+		releaseIdle := make(chan struct{})
+		var idleFinished, sawStreamingInIdle, sawActiveCmdInIdle atomic.Bool
+
+		onState := func(st protocol.StreamStatus, _ string) {
+			switch st {
+			case protocol.StreamStatusLive:
+				select {
+				case liveCh <- struct{}{}:
+				default:
+				}
+			case protocol.StreamStatusIdle:
+				sawStreamingInIdle.Store(sup.IsStreaming())
+				_, active := sup.ActiveCommand()
+				sawActiveCmdInIdle.Store(active)
+				close(idleEntered)
+				<-releaseIdle
+				idleFinished.Store(true)
+			}
+		}
+
+		if err := sup.StartStream(context.Background(), validStreamCmd("1080p15"), onState); err != nil {
+			t.Fatalf("StartStream failed: %v", err)
+		}
+
+		select {
+		case <-liveCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for StreamStatusLive")
+		}
+
+		stopDone := make(chan struct{})
+		go func() {
+			defer close(stopDone)
+			sup.StopStream()
+		}()
+
+		select {
+		case <-idleEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for terminal Idle callback")
+		}
+
+		if sawStreamingInIdle.Load() {
+			close(releaseIdle)
+			t.Fatal("expected IsStreaming() == false inside terminal Idle callback")
+		}
+		if sawActiveCmdInIdle.Load() {
+			close(releaseIdle)
+			t.Fatal("expected ActiveCommand() == false inside terminal Idle callback")
+		}
+
+		select {
+		case <-stopDone:
+			close(releaseIdle)
+			t.Fatal("StopStream returned before terminal Idle callback completed")
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		close(releaseIdle)
+
+		select {
+		case <-stopDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("StopStream did not return after terminal Idle callback unblocked")
+		}
+
+		if !idleFinished.Load() {
+			t.Fatal("expected terminal Idle callback to have finished before StopStream returned")
+		}
+	})
+}
+
+func TestSupervisorCheckLivenessDetectsWedgedTeardownWithoutBlocking(t *testing.T) {
+	t.Parallel()
+
+	sup := NewSupervisor("rpicam-vid", "rpicam-still", "ffmpeg", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	sup.gracePeriod = 400 * time.Millisecond
+
+	var clockMu sync.Mutex
+	cur := time.Date(2026, time.December, 20, 6, 0, 0, 0, time.UTC)
+	sup.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return cur
+	}
+
+	budget := sup.graceDuration() + defaultWaitDelay + livenessOpMuSlack
+
+	// Healthy when no teardown is in progress.
+	if err := sup.CheckLiveness(); err != nil {
+		t.Fatalf("expected healthy with nil teardownStart, got %v", err)
+	}
+
+	// Verify terminatePipelineProcs records and clears teardownStart cleanly.
+	sup.terminatePipelineProcs()
+	if got := sup.teardownStart.Load(); got != nil {
+		t.Fatalf("expected teardownStart cleared after terminatePipelineProcs, got %v", *got)
+	}
+
+	// Simulate an active pipeline teardown (e.g. spontaneous crash) while opMu is held separately.
+	teardownStarted := cur
+	sup.teardownStart.Store(&teardownStarted)
+	defer sup.teardownStart.Store(nil)
+
+	// Hold raw opMu without opHoldStart to confirm CheckLiveness never blocks on opMu.
+	sup.opMu.Lock()
+	defer sup.opMu.Unlock()
+
+	// Within budget (and at exact boundary) -> stays healthy.
+	clockMu.Lock()
+	cur = teardownStarted.Add(budget)
+	clockMu.Unlock()
+	if err := sup.CheckLiveness(); err != nil {
+		t.Fatalf("expected healthy at exact teardown budget (%s), got %v", budget, err)
+	}
+
+	// Concurrent lock-free checks while teardown is within budget must not race or block.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 25 {
+				if err := sup.CheckLiveness(); err != nil {
+					t.Errorf("unexpected error within teardown budget: %v", err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Exceeding teardown budget -> fails immediately without blocking on opMu.
+	clockMu.Lock()
+	cur = teardownStarted.Add(budget + 100*time.Millisecond)
+	clockMu.Unlock()
+
+	start := time.Now()
+	err := sup.CheckLiveness()
+	if err == nil {
+		t.Fatalf("expected CheckLiveness error once teardown exceeded budget %s", budget)
+	}
+	if time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("CheckLiveness blocked for %v while opMu was held", time.Since(start))
+	}
+
+	// Clearing teardownStart restores health.
+	sup.teardownStart.Store(nil)
+	if err := sup.CheckLiveness(); err != nil {
+		t.Fatalf("expected healthy after teardownStart cleared, got %v", err)
 	}
 }

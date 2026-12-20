@@ -259,7 +259,7 @@ func combinedRangeHeader(r *http.Request) string {
 func (s *Server) writeRangeNotSatisfiable(w http.ResponseWriter, r *http.Request, key string, item store.MediaItem, thumb bool, rangeErr error) {
 	total := int64(-1)
 	var rnsErr *storage.RangeNotSatisfiableError
-	if errors.As(rangeErr, &rnsErr) && rnsErr.TotalSize > 0 {
+	if errors.As(rangeErr, &rnsErr) && rnsErr.TotalSize >= 0 {
 		total = rnsErr.TotalSize
 	} else if (!thumb || item.ThumbKey == item.ObjectKey) && item.SizeBytes > 0 {
 		total = item.SizeBytes
