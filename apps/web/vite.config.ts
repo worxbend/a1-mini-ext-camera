@@ -1,3 +1,4 @@
+/// <reference types="vitest/config" />
 import { defineConfig } from "vite";
 import solidPlugin from "@solidjs/vite-plugin";
 import tailwindcss from "@tailwindcss/vite";
@@ -19,5 +20,11 @@ export default defineConfig({
   build: {
     target: "es2022",
     outDir: "dist",
+  },
+  test: {
+    environment: "jsdom",
+    globals: false,
+    clearMocks: true,
+    restoreMocks: true,
   },
 });

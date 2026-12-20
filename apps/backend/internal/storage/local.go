@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"mime"
 	"os"
+	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -89,6 +92,9 @@ func (s *LocalStore) Head(_ context.Context, key string) (ObjectMeta, error) {
 	if err != nil {
 		return ObjectMeta{}, err
 	}
+	if st.IsDir() {
+		return ObjectMeta{}, ErrNotFound
+	}
 	return ObjectMeta{
 		Key:          key,
 		SizeBytes:    st.Size(),
@@ -114,6 +120,10 @@ func (s *LocalStore) GetRange(_ context.Context, key string, br *ByteRange) (*Ob
 		_ = f.Close()
 		return nil, err
 	}
+	if st.IsDir() {
+		_ = f.Close()
+		return nil, ErrNotFound
+	}
 
 	total := st.Size()
 	ct := detectContentType(key)
@@ -129,15 +139,30 @@ func (s *LocalStore) GetRange(_ context.Context, key string, br *ByteRange) (*Ob
 		}, nil
 	}
 
-	start := br.Start
-	end := br.End
-	if end < 0 || end >= total {
-		end = total - 1
-	}
-	if start < 0 || start >= total || end < start {
+	var start, end int64
+	if br.Suffix < 0 {
 		_ = f.Close()
-		return nil, fmt.Errorf("unsatisfiable range %d-%d for size %d", start, end, total)
+		return nil, ErrRangeNotSatisfiable
 	}
+	if br.Suffix > 0 {
+		if total == 0 {
+			_ = f.Close()
+			return nil, ErrRangeNotSatisfiable
+		}
+		start = max(total-br.Suffix, 0)
+		end = total - 1
+	} else {
+		start = br.Start
+		end = br.End
+		if end < 0 || end >= total {
+			end = total - 1
+		}
+		if total == 0 || start < 0 || start >= total || end < start {
+			_ = f.Close()
+			return nil, ErrRangeNotSatisfiable
+		}
+	}
+
 	if _, err := f.Seek(start, io.SeekStart); err != nil {
 		_ = f.Close()
 		return nil, err
@@ -164,6 +189,88 @@ func (s *LocalStore) Delete(_ context.Context, key string) error {
 		return nil
 	}
 	return err
+}
+
+func (s *LocalStore) List(ctx context.Context, prefix string) ([]ObjectMeta, error) {
+	normPrefix := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(prefix)), "/")
+	if strings.Contains(normPrefix, "..") {
+		return nil, fmt.Errorf("invalid list prefix %q", prefix)
+	}
+
+	walkRoot := s.root
+	if normPrefix != "" {
+		dirPrefix := normPrefix
+		if !strings.HasSuffix(dirPrefix, "/") {
+			dirPrefix = path.Dir(dirPrefix)
+		}
+		dirPrefix = strings.Trim(dirPrefix, "/")
+		if dirPrefix != "" && dirPrefix != "." {
+			candidate, err := s.resolve(dirPrefix)
+			if err != nil {
+				return nil, err
+			}
+			st, err := os.Stat(candidate)
+			if errors.Is(err, os.ErrNotExist) {
+				return []ObjectMeta{}, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			if st.IsDir() {
+				walkRoot = candidate
+			} else {
+				walkRoot = filepath.Dir(candidate)
+			}
+		}
+	}
+
+	out := make([]ObjectMeta, 0)
+	err := filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), ".upload-") {
+			return nil
+		}
+		rel, err := filepath.Rel(s.root, p)
+		if err != nil {
+			return err
+		}
+		key := filepath.ToSlash(rel)
+		if normPrefix != "" && !strings.HasPrefix(key, normPrefix) {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		out = append(out, ObjectMeta{
+			Key:          key,
+			SizeBytes:    info.Size(),
+			ContentType:  detectContentType(key),
+			LastModified: info.ModTime().UTC(),
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Key < out[j].Key
+	})
+	return out, nil
 }
 
 type limitedReadCloser struct {

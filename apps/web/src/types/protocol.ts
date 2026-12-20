@@ -2,6 +2,26 @@ export type StreamMode = "on_demand" | "always_on";
 
 export type StreamStatus = "idle" | "starting" | "live" | "stopping" | "error";
 
+export type RotationDeg = 0 | 90 | 180 | 270;
+
+export type AWBMode = "auto" | "tungsten" | "fluorescent" | "indoor" | "daylight" | "cloudy";
+
+export type GCodeState = "" | "IDLE" | "PREPARE" | "RUNNING" | "PAUSE" | "FINISH" | "FAILED";
+
+export type MediaKind = "snapshot" | "recording" | "timelapse";
+
+export type AlertChannelKind = "telegram" | "discord" | "webhook";
+
+export type AlertRuleKey =
+  | "print_started"
+  | "print_finished"
+  | "print_failed"
+  | "pi_overheat"
+  | "pi_throttled"
+  | "camera_online"
+  | "camera_offline"
+  | "quota_warn";
+
 export interface StreamProfile {
   preset: string;
   width: number;
@@ -12,11 +32,11 @@ export interface StreamProfile {
 }
 
 export interface CameraControls {
-  rotation_deg: number;
+  rotation_deg: RotationDeg;
   hflip: boolean;
   vflip: boolean;
   ev: number;
-  awb: string;
+  awb: AWBMode;
 }
 
 export interface TimelapseConfig {
@@ -24,6 +44,20 @@ export interface TimelapseConfig {
   trigger_mode: "layer" | "interval" | "both";
   interval_sec: number;
   output_fps: number;
+}
+
+export interface TimelapseStatus {
+  camera_id: string;
+  active: boolean;
+  job_id?: string;
+  subtask_name?: string;
+  trigger_mode?: TimelapseConfig["trigger_mode"];
+  frame_count: number;
+  last_layer: number;
+  output_fps?: number;
+  started_at?: string;
+  last_capture_at?: string;
+  manual?: boolean;
 }
 
 export interface HelloPayload {
@@ -51,7 +85,7 @@ export interface PiTelemetry {
 
 export interface PrinterState {
   connected: boolean;
-  gcode_state: string;
+  gcode_state: GCodeState;
   subtask_name?: string;
   layer_num: number;
   total_layer_num: number;
@@ -74,6 +108,7 @@ export interface CameraRuntime {
   hello?: HelloPayload;
   telemetry?: PiTelemetry;
   printer?: PrinterState;
+  active_timelapse?: TimelapseStatus | null;
   updated_at?: string;
 }
 
@@ -101,10 +136,61 @@ export interface WatchResponse {
   runtime: CameraRuntime;
 }
 
+export interface MediaMeta {
+  display_rotation_deg?: RotationDeg;
+  frames?: number;
+  fps?: number;
+}
+
+export function parseMediaMeta(metaJson?: string): MediaMeta {
+  if (!metaJson) return {};
+  try {
+    const parsed: unknown = JSON.parse(metaJson);
+    if (!parsed || typeof parsed !== "object") return {};
+    const rec = parsed as Record<string, unknown>;
+    const out: MediaMeta = {};
+    if (
+      rec.display_rotation_deg === 0 ||
+      rec.display_rotation_deg === 90 ||
+      rec.display_rotation_deg === 180 ||
+      rec.display_rotation_deg === 270
+    ) {
+      out.display_rotation_deg = rec.display_rotation_deg;
+    }
+    if (typeof rec.frames === "number" && Number.isFinite(rec.frames)) {
+      out.frames = rec.frames;
+    }
+    if (typeof rec.fps === "number" && Number.isFinite(rec.fps)) {
+      out.fps = rec.fps;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function displayRotationDeg(
+  source?: string | MediaMeta | { meta_json?: string } | null,
+): RotationDeg {
+  if (!source) return 0;
+  let meta: MediaMeta;
+  if (typeof source === "string") {
+    meta = parseMediaMeta(source);
+  } else if ("meta_json" in source && typeof source.meta_json === "string") {
+    meta = parseMediaMeta(source.meta_json);
+  } else if ("display_rotation_deg" in source) {
+    meta = source;
+  } else {
+    meta = {};
+  }
+  const deg = meta.display_rotation_deg;
+  return deg === 90 || deg === 180 || deg === 270 ? deg : 0;
+}
+
 export interface MediaItem {
   id: string;
   camera_id: string;
-  kind: "snapshot" | "recording" | "timelapse";
+  kind: MediaKind;
   title: string;
   object_key: string;
   thumb_key?: string;
@@ -116,13 +202,42 @@ export interface MediaItem {
   created_at: string;
 }
 
+export interface MediaKindStat {
+  count: number;
+  bytes: number;
+}
+
+export interface MediaListResponse {
+  items: MediaItem[];
+  used_bytes: number;
+  quota_bytes: number;
+  by_kind: Partial<Record<MediaKind, MediaKindStat>> & Record<string, MediaKindStat>;
+}
+
+export interface AlertChannelConfigSummary {
+  chat_id?: string;
+  api_base_url?: string;
+  has_bot_token?: boolean;
+  webhook_host?: string;
+  has_webhook_url?: boolean;
+  has_secret?: boolean;
+}
+
 export interface AlertChannel {
   id: string;
-  kind: "telegram" | "discord" | "webhook";
+  kind: AlertChannelKind;
   name: string;
-  config_json: string;
   enabled: boolean;
+  config_summary: AlertChannelConfigSummary;
   created_at: string;
+}
+
+export interface AlertRule {
+  rule_key: AlertRuleKey;
+  enabled: boolean;
+  threshold_value?: number | null;
+  cooldown_sec: number;
+  updated_at: string;
 }
 
 export interface AlertEvent {
@@ -134,12 +249,63 @@ export interface AlertEvent {
   created_at: string;
 }
 
-export interface BrowserEvent {
-  type: "camera_status" | "telemetry" | "printer_state" | "media_created" | "media_deleted" | "alert";
+export interface CameraStatusEvent {
+  type: "camera_status";
+  camera_id: string;
+  ts: string;
+  payload: CameraRuntime;
+}
+
+export interface TelemetryEvent {
+  type: "telemetry";
+  camera_id: string;
+  ts: string;
+  payload: PiTelemetry;
+}
+
+export interface PrinterStateEvent {
+  type: "printer_state";
+  camera_id: string;
+  ts: string;
+  payload: PrinterState;
+}
+
+export interface MediaCreatedEvent {
+  type: "media_created";
+  camera_id: string;
+  ts: string;
+  payload: MediaItem;
+}
+
+export interface MediaDeletedEvent {
+  type: "media_deleted";
+  camera_id: string;
+  ts: string;
+  payload: { id: string };
+}
+
+export interface TimelapseStatusEvent {
+  type: "timelapse_status";
+  camera_id: string;
+  ts: string;
+  payload: TimelapseStatus;
+}
+
+export interface GlobalAlertEvent {
+  type: "alert";
   camera_id?: string;
   ts: string;
-  payload?: unknown;
+  payload: AlertEvent;
 }
+
+export type BrowserEvent =
+  | CameraStatusEvent
+  | TelemetryEvent
+  | PrinterStateEvent
+  | MediaCreatedEvent
+  | MediaDeletedEvent
+  | TimelapseStatusEvent
+  | GlobalAlertEvent;
 
 export interface AuthUser {
   id: string;

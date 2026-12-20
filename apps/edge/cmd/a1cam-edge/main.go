@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
@@ -38,8 +39,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	deps := camera.CheckDependencies(
+		cfg.Camera.RpicamVidBin,
+		cfg.Camera.RpicamStill,
+		cfg.Camera.FFmpegBin,
+	)
+
 	if *checkConfig {
 		fmt.Printf("config ok (%s)\n", *cfgPath)
+		fmt.Print(deps.Summary())
 		return
 	}
 
@@ -47,10 +55,14 @@ func main() {
 		Level: slog.LevelInfo,
 	}))
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	ctx, cancel := context.WithCancel(sigCtx)
+	defer cancel()
 
-	sample := telemetry.CollectLinux()
+	deps.Log(logger)
+
+	sample := telemetry.CollectLinuxContext(ctx)
 	logger.Info("starting a1cam-edge",
 		"version", version,
 		"arch", runtime.GOARCH,
@@ -69,9 +81,25 @@ func main() {
 	)
 	edgeAgent := agent.New(version, cfg, camSup, logger)
 
+	var bgWG sync.WaitGroup
+
+	// Signal systemd STOPPING=1 as soon as shutdown is requested (before stream/MQTT teardown).
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		<-ctx.Done()
+		if err := systemd.Stopping(); err != nil {
+			logger.Warn("systemd STOPPING notification failed", "error", err)
+		}
+	}()
+
 	if cfg.Printer.Enabled {
 		printerClient := bambu.NewClient(cfg.Printer, logger, edgeAgent.SendPrinterState)
-		go printerClient.Run(ctx)
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			printerClient.Run(ctx)
+		}()
 	}
 
 	if err := systemd.Ready(); err != nil {
@@ -79,7 +107,9 @@ func main() {
 	}
 
 	if wdInterval := systemd.WatchdogInterval(); wdInterval > 0 {
+		bgWG.Add(1)
 		go func() {
+			defer bgWG.Done()
 			wdTicker := time.NewTicker(wdInterval)
 			defer wdTicker.Stop()
 			for {
@@ -97,6 +127,7 @@ func main() {
 	}
 
 	edgeAgent.Run(ctx)
-	_ = systemd.Stopping()
+	cancel()
+	bgWG.Wait()
 	logger.Info("a1cam-edge stopped cleanly")
 }

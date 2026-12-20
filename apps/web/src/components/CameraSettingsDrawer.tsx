@@ -1,7 +1,7 @@
 import { createSignal } from "solid-js";
 import { Show } from "@solidjs/web";
 import { api } from "../lib/api";
-import type { Camera, CameraControls, TimelapseConfig } from "../types/protocol";
+import type { AWBMode, Camera, CameraControls, RotationDeg, TimelapseConfig } from "../types/protocol";
 
 export function CameraSettingsDrawer(props: {
   camera: Camera;
@@ -10,23 +10,30 @@ export function CameraSettingsDrawer(props: {
   onDeleted: (id: string) => void;
   onToast: (msg: string) => void;
 }) {
-  const [preset, setPreset] = createSignal(props.camera.profile.preset || "1080p15");
-  const [rotation, setRotation] = createSignal(props.camera.controls.rotation_deg);
-  const [hflip, setHflip] = createSignal(props.camera.controls.hflip);
-  const [vflip, setVflip] = createSignal(props.camera.controls.vflip);
-  const [ev, setEv] = createSignal(props.camera.controls.ev);
-  const [awb, setAwb] = createSignal(props.camera.controls.awb || "auto");
-  const [tlEnabled, setTlEnabled] = createSignal(props.camera.timelapse_config.enabled);
+  // SolidJS v2 writable derived signals resync cleanly whenever props.camera changes
+  const [preset, setPreset] = createSignal(() => props.camera.profile.preset || "1080p15");
+  const [rotation, setRotation] = createSignal<RotationDeg>(() => props.camera.controls.rotation_deg);
+  const [hflip, setHflip] = createSignal(() => props.camera.controls.hflip);
+  const [vflip, setVflip] = createSignal(() => props.camera.controls.vflip);
+  const [ev, setEv] = createSignal(() => props.camera.controls.ev);
+  const [awb, setAwb] = createSignal<AWBMode>(() => props.camera.controls.awb || "auto");
+  const [tlEnabled, setTlEnabled] = createSignal(() => props.camera.timelapse_config.enabled);
   const [tlTrigger, setTlTrigger] = createSignal<TimelapseConfig["trigger_mode"]>(
-    props.camera.timelapse_config.trigger_mode || "layer",
+    () => props.camera.timelapse_config.trigger_mode || "layer",
   );
-  const [tlFps, setTlFps] = createSignal(props.camera.timelapse_config.output_fps || 24);
-  const [rotatedToken, setRotatedToken] = createSignal<string | null>(null);
+  const [tlInterval, setTlInterval] = createSignal(() => props.camera.timelapse_config.interval_sec || 30);
+  const [tlFps, setTlFps] = createSignal(() => props.camera.timelapse_config.output_fps || 24);
+  const [rotatedToken, setRotatedToken] = createSignal<string | null>(() => {
+    void props.camera.id;
+    return null;
+  });
   const [saving, setSaving] = createSignal(false);
 
   const handleSave = async () => {
     setSaving(true);
     try {
+      const clampedInterval = Math.min(3600, Math.max(5, Math.round(tlInterval() || 30)));
+      const clampedFps = Math.min(60, Math.max(10, Math.round(tlFps() || 24)));
       const controls: CameraControls = {
         rotation_deg: rotation(),
         hflip: hflip(),
@@ -37,8 +44,8 @@ export function CameraSettingsDrawer(props: {
       const tl: TimelapseConfig = {
         enabled: tlEnabled(),
         trigger_mode: tlTrigger(),
-        interval_sec: props.camera.timelapse_config.interval_sec || 30,
-        output_fps: tlFps(),
+        interval_sec: clampedInterval,
+        output_fps: clampedFps,
       };
       const res = await api.updateControls(props.camera.id, {
         preset: preset(),
@@ -94,7 +101,7 @@ export function CameraSettingsDrawer(props: {
           </div>
           <button
             type="button"
-            onClick={props.onClose}
+            onClick={() => props.onClose()}
             class="rounded-lg border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
           >
             Close
@@ -120,7 +127,7 @@ export function CameraSettingsDrawer(props: {
               <label class="block text-xs font-medium text-zinc-300">Rotation</label>
               <select
                 value={String(rotation())}
-                onChange={(e) => setRotation(Number(e.currentTarget.value))}
+                onChange={(e) => setRotation(Number(e.currentTarget.value) as RotationDeg)}
                 class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
               >
                 <option value="0">0° (ISP)</option>
@@ -133,7 +140,7 @@ export function CameraSettingsDrawer(props: {
               <label class="block text-xs font-medium text-zinc-300">White Balance (AWB)</label>
               <select
                 value={awb()}
-                onChange={(e) => setAwb(e.currentTarget.value)}
+                onChange={(e) => setAwb(e.currentTarget.value as AWBMode)}
                 class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
               >
                 <option value="auto">Auto</option>
@@ -173,12 +180,12 @@ export function CameraSettingsDrawer(props: {
             />
           </div>
 
-          <div class="rounded-xl border border-zinc-800 bg-zinc-950/60 p-3.5 space-y-3">
+          <div class="space-y-3 rounded-xl border border-zinc-800 bg-zinc-950/60 p-3.5">
             <div class="flex items-center justify-between">
               <span class="text-xs font-semibold text-zinc-200">Auto Print Timelapse</span>
               <input type="checkbox" checked={tlEnabled()} onChange={(e) => setTlEnabled(e.currentTarget.checked)} />
             </div>
-            <div class="grid grid-cols-2 gap-3 text-xs">
+            <div class="grid grid-cols-3 gap-2.5 text-xs">
               <div>
                 <label class="text-zinc-400">Trigger</label>
                 <select
@@ -186,14 +193,31 @@ export function CameraSettingsDrawer(props: {
                   onChange={(e) => setTlTrigger(e.currentTarget.value as TimelapseConfig["trigger_mode"])}
                   class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-zinc-100"
                 >
-                  <option value="layer">Bambu Layer Change</option>
-                  <option value="interval">Time Interval</option>
-                  <option value="both">Layer + Interval</option>
+                  <option value="layer">Layer</option>
+                  <option value="interval">Interval</option>
+                  <option value="both">Both</option>
                 </select>
               </div>
               <div>
-                <label class="text-zinc-400">Output FPS</label>
+                <label class="text-zinc-400" for="tl-interval-sec">
+                  Interval (s)
+                </label>
                 <input
+                  id="tl-interval-sec"
+                  type="number"
+                  min="5"
+                  max="3600"
+                  value={tlInterval()}
+                  onInput={(e) => setTlInterval(Number(e.currentTarget.value))}
+                  class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-zinc-100"
+                />
+              </div>
+              <div>
+                <label class="text-zinc-400" for="tl-output-fps">
+                  Output FPS
+                </label>
+                <input
+                  id="tl-output-fps"
                   type="number"
                   min="10"
                   max="60"
@@ -223,7 +247,7 @@ export function CameraSettingsDrawer(props: {
             </button>
           </div>
 
-          <div class="border-t border-zinc-800 pt-4 space-y-2">
+          <div class="space-y-2 border-t border-zinc-800 pt-4">
             <p class="text-xs font-semibold text-zinc-300">Device Provisioning & Danger Zone</p>
             <button
               type="button"

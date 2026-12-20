@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Client talks to MediaMTX's internal-only v3 Control API (:9997) to toggle per-camera recording.
@@ -22,16 +24,39 @@ type Client struct {
 // NewClient constructs a MediaMTX internal Control API client.
 func NewClient(baseURL, internalToken string) *Client {
 	return &Client{
-		baseURL:       strings.TrimRight(baseURL, "/"),
+		baseURL:       strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		internalToken: internalToken,
-		httpClient:    &http.Client{Timeout: 8 * time.Second},
+		httpClient: &http.Client{
+			Timeout: 8 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return errors.New("mediamtx api redirects are not allowed")
+			},
+		},
 	}
+}
+
+func validateStreamPath(streamPath string) error {
+	if streamPath == "" {
+		return errors.New("mediamtx stream path must not be empty")
+	}
+	if strings.Contains(streamPath, "/") || strings.Contains(streamPath, `\`) || strings.Contains(streamPath, "..") {
+		return fmt.Errorf("invalid mediamtx stream path %q", streamPath)
+	}
+	for _, r := range streamPath {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return fmt.Errorf("invalid character in mediamtx stream path %q", streamPath)
+		}
+	}
+	return nil
 }
 
 // SetRecording enables or disables MediaMTX fMP4 segment recording for streamPath.
 func (c *Client) SetRecording(ctx context.Context, streamPath string, enabled bool) error {
 	if c.baseURL == "" {
-		return nil
+		return errors.New("mediamtx api base URL is not configured")
+	}
+	if err := validateStreamPath(streamPath); err != nil {
+		return err
 	}
 	body, err := json.Marshal(map[string]any{"record": enabled})
 	if err != nil {
@@ -39,17 +64,25 @@ func (c *Client) SetRecording(ctx context.Context, streamPath string, enabled bo
 	}
 
 	escaped := url.PathEscape(streamPath)
-	// Try patching an existing dynamic path config first; if 404, add it.
 	patchURL := fmt.Sprintf("%s/v3/config/paths/patch/%s", c.baseURL, escaped)
 	status, respBody, err := c.do(ctx, http.MethodPatch, patchURL, body)
 	if err != nil {
 		return err
 	}
 	if status == http.StatusNotFound {
+		if !enabled {
+			return nil
+		}
 		addURL := fmt.Sprintf("%s/v3/config/paths/add/%s", c.baseURL, escaped)
 		status, respBody, err = c.do(ctx, http.MethodPost, addURL, body)
 		if err != nil {
 			return err
+		}
+		if status == http.StatusBadRequest || status == http.StatusConflict {
+			status, respBody, err = c.do(ctx, http.MethodPatch, patchURL, body)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	if status < 200 || status >= 300 {

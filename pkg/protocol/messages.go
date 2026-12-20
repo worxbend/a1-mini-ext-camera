@@ -1,10 +1,16 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"net"
+	"strconv"
+	"strings"
 	"time"
+	"unicode"
 )
 
 // MessageType identifies the payload carried inside a WSS control Envelope.
@@ -12,13 +18,11 @@ type MessageType string
 
 const (
 	TypeHello          MessageType = "hello"
-	TypeHeartbeat      MessageType = "heartbeat"
 	TypeTelemetry      MessageType = "telemetry"
 	TypePrinterState   MessageType = "printer_state"
 	TypeStreamState    MessageType = "stream_state"
 	TypeStartStream    MessageType = "start_stream"
 	TypeStopStream     MessageType = "stop_stream"
-	TypeRestartStream  MessageType = "restart_stream"
 	TypeUpdateControls MessageType = "update_controls"
 	TypeCaptureFrame   MessageType = "capture_frame"
 	TypeFrameResult    MessageType = "frame_result"
@@ -53,10 +57,11 @@ func NewEnvelope(msgType MessageType, requestID string, payload any) (Envelope, 
 
 // DecodePayload unmarshals the envelope payload into dst.
 func (e Envelope) DecodePayload(dst any) error {
-	if len(e.Payload) == 0 {
+	trimmed := bytes.TrimSpace(e.Payload)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return errors.New("empty envelope payload")
 	}
-	return json.Unmarshal(e.Payload, dst)
+	return json.Unmarshal(trimmed, dst)
 }
 
 // StreamMode determines whether a camera streams only on demand or continuously.
@@ -107,6 +112,9 @@ func (p StreamProfile) Validate() error {
 	if p.Width < 320 || p.Width > 1920 || p.Height < 240 || p.Height > 1080 {
 		return fmt.Errorf("invalid resolution %dx%d", p.Width, p.Height)
 	}
+	if p.Width%2 != 0 || p.Height%2 != 0 {
+		return fmt.Errorf("invalid resolution %dx%d (width and height must be even for YUV420 H.264)", p.Width, p.Height)
+	}
 	if p.FPS < 1 || p.FPS > 30 {
 		return fmt.Errorf("invalid fps %d (must be 1..30)", p.FPS)
 	}
@@ -146,6 +154,14 @@ func (c CameraControls) DisplayRotationDeg() int {
 	return 0
 }
 
+// Normalize returns a copy of c with defaults applied (empty AWB becomes "auto").
+func (c CameraControls) Normalize() CameraControls {
+	if c.AWB == "" {
+		c.AWB = "auto"
+	}
+	return c
+}
+
 // Validate checks supported rotation, EV, and AWB settings.
 func (c CameraControls) Validate() error {
 	switch c.RotationDeg {
@@ -153,8 +169,8 @@ func (c CameraControls) Validate() error {
 	default:
 		return fmt.Errorf("invalid rotation_deg %d (must be 0, 90, 180, or 270)", c.RotationDeg)
 	}
-	if c.EV < -2.0 || c.EV > 2.0 {
-		return fmt.Errorf("invalid ev %.2f (must be -2.0..2.0)", c.EV)
+	if math.IsNaN(c.EV) || math.IsInf(c.EV, 0) || c.EV < -2.0 || c.EV > 2.0 {
+		return fmt.Errorf("invalid ev %.2f (must be finite and -2.0..2.0)", c.EV)
 	}
 	switch c.AWB {
 	case "", "auto", "tungsten", "fluorescent", "indoor", "daylight", "cloudy":
@@ -180,6 +196,14 @@ func DefaultTimelapseConfig() TimelapseConfig {
 		IntervalSec: 30,
 		OutputFPS:   24,
 	}
+}
+
+// Normalize returns a copy of c with defaults applied (empty TriggerMode becomes "layer").
+func (c TimelapseConfig) Normalize() TimelapseConfig {
+	if c.TriggerMode == "" {
+		c.TriggerMode = "layer"
+	}
+	return c
 }
 
 // Validate checks timelapse configuration bounds.
@@ -209,6 +233,31 @@ type StartStreamCommand struct {
 	SRTPassphrase string         `json:"srt_passphrase"` // AES-128/256 passphrase (10..79 chars)
 }
 
+// Validate checks the stream profile, controls, SRT address/passphrase, and streamid fields.
+func (c StartStreamCommand) Validate() error {
+	if err := c.Profile.Validate(); err != nil {
+		return fmt.Errorf("profile: %w", err)
+	}
+	if err := c.Controls.Validate(); err != nil {
+		return fmt.Errorf("controls: %w", err)
+	}
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(c.SRTAddress))
+	if err != nil || strings.TrimSpace(host) == "" {
+		return fmt.Errorf("invalid srt_address %q (expected host:port)", c.SRTAddress)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid srt_address port %q", portStr)
+	}
+	if len(c.SRTPassphrase) != 0 && (len(c.SRTPassphrase) < 10 || len(c.SRTPassphrase) > 79) {
+		return fmt.Errorf("invalid srt_passphrase length %d (must be 0 or 10..79)", len(c.SRTPassphrase))
+	}
+	if _, err := c.FormatSRTStreamID(); err != nil {
+		return err
+	}
+	return nil
+}
+
 // FormatSRTStreamID formats the standard SRT streamid accepted by MediaMTX's authHTTPAddress parser.
 func (c StartStreamCommand) FormatSRTStreamID() (string, error) {
 	for _, field := range []struct {
@@ -223,12 +272,16 @@ func (c StartStreamCommand) FormatSRTStreamID() (string, error) {
 			return "", fmt.Errorf("missing %s", field.name)
 		}
 		for _, r := range field.val {
-			if r == ',' || r == '\r' || r == '\n' || r == ' ' {
+			if r == ',' || r == '=' || r == '&' || r == '#' || r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
 				return "", fmt.Errorf("invalid character in %s", field.name)
 			}
 		}
 	}
-	return fmt.Sprintf("#!::m=publish,r=%s,u=%s,s=%s", c.StreamPath, c.PublishUser, c.PublishToken), nil
+	streamID := fmt.Sprintf("#!::m=publish,r=%s,u=%s,s=%s", c.StreamPath, c.PublishUser, c.PublishToken)
+	if len(streamID) > 512 {
+		return "", fmt.Errorf("srt streamid length %d exceeds 512 bytes", len(streamID))
+	}
+	return streamID, nil
 }
 
 // UpdateControlsCommand pushes updated profile/ISP settings to a connected edge agent.
@@ -248,8 +301,8 @@ type CaptureFrameCommand struct {
 
 // FrameResultPayload notifies the backend of a capture_frame outcome (e.g. busy_streaming or error).
 type FrameResultPayload struct {
-	Status string `json:"status"` // "uploaded", "busy_streaming", "error"
-	Detail string `json:"detail,omitempty"`
+	Status FrameResultStatus `json:"status"` // "uploaded", "busy_streaming", "error"
+	Detail string            `json:"detail,omitempty"`
 }
 
 // ErrorPayload carries a structured error message over WSS.
@@ -311,6 +364,7 @@ type PrinterState struct {
 type PrinterDelta struct {
 	GCodeState      *string  `json:"gcode_state,omitempty"`
 	SubtaskName     *string  `json:"subtask_name,omitempty"`
+	GCodeFile       *string  `json:"gcode_file,omitempty"`
 	LayerNum        *int     `json:"layer_num,omitempty"`
 	TotalLayerNum   *int     `json:"total_layer_num,omitempty"`
 	ProgressPct     *int     `json:"mc_percent,omitempty"`
@@ -325,12 +379,65 @@ type PrinterDelta struct {
 // ApplyDelta merges present fields from a partial Bambu report into s without zeroing omitted fields.
 func (s *PrinterState) ApplyDelta(d PrinterDelta, at time.Time) {
 	s.Connected = true
+
+	prevState := strings.ToUpper(strings.TrimSpace(s.GCodeState))
+	newState := prevState
 	if d.GCodeState != nil {
-		s.GCodeState = *d.GCodeState
+		if trimmed := strings.ToUpper(strings.TrimSpace(*d.GCodeState)); trimmed != "" {
+			newState = trimmed
+			s.GCodeState = trimmed
+		}
 	}
+
+	enteringIdle := d.GCodeState != nil && newState == "IDLE"
+	startingNewPrint := (prevState == "" || prevState == "IDLE" || prevState == "FINISH" || prevState == "FAILED") &&
+		(newState == "PREPARE" || newState == "RUNNING")
+	if enteringIdle || startingNewPrint {
+		s.LayerNum = 0
+		s.TotalLayerNum = 0
+		s.ProgressPct = 0
+		s.RemainingMin = 0
+		s.SubtaskName = ""
+	}
+
+	isActive := s.GCodeState == "PREPARE" || s.GCodeState == "RUNNING" || s.GCodeState == "PAUSE"
+
+	// Resolve incoming subtask_name with gcode_file fallback when subtask_name is absent or empty.
+	var nextSubtask string
+	hasNextSubtask := false
+	clearSubtask := false
 	if d.SubtaskName != nil {
-		s.SubtaskName = *d.SubtaskName
+		sub := strings.TrimSpace(*d.SubtaskName)
+		if sub != "" {
+			nextSubtask = sub
+			hasNextSubtask = true
+		} else if d.GCodeFile != nil && strings.TrimSpace(*d.GCodeFile) != "" {
+			if s.SubtaskName == "" || !isActive {
+				nextSubtask = strings.TrimSpace(*d.GCodeFile)
+				hasNextSubtask = true
+			}
+		} else if !isActive {
+			clearSubtask = true
+		}
+	} else if d.GCodeFile != nil {
+		if gf := strings.TrimSpace(*d.GCodeFile); gf != "" && s.SubtaskName == "" {
+			nextSubtask = gf
+			hasNextSubtask = true
+		}
 	}
+
+	if clearSubtask {
+		s.SubtaskName = ""
+	} else if hasNextSubtask {
+		if s.SubtaskName != "" && nextSubtask != s.SubtaskName {
+			s.LayerNum = 0
+			s.TotalLayerNum = 0
+			s.ProgressPct = 0
+			s.RemainingMin = 0
+		}
+		s.SubtaskName = nextSubtask
+	}
+
 	if d.LayerNum != nil {
 		s.LayerNum = *d.LayerNum
 	}
@@ -358,6 +465,22 @@ func (s *PrinterState) ApplyDelta(d PrinterDelta, at time.Time) {
 	if d.PrintSpeedLevel != nil {
 		s.PrintSpeedLevel = *d.PrintSpeedLevel
 	}
+
+	if s.LayerNum < 0 {
+		s.LayerNum = 0
+	}
+	if s.TotalLayerNum < 0 {
+		s.TotalLayerNum = 0
+	}
+	if s.RemainingMin < 0 {
+		s.RemainingMin = 0
+	}
+	if s.ProgressPct < 0 {
+		s.ProgressPct = 0
+	} else if s.ProgressPct > 100 {
+		s.ProgressPct = 100
+	}
+
 	s.UpdatedAt = at.UTC()
 }
 
@@ -376,8 +499,8 @@ type MediaMTXAuthRequest struct {
 
 // BrowserEvent is fanned out over /ws/v1/events to authenticated WebUI clients.
 type BrowserEvent struct {
-	Type      string    `json:"type"` // camera_status, telemetry, printer_state, media_created, media_deleted, alert
-	CameraID  string    `json:"camera_id,omitempty"`
-	Timestamp time.Time `json:"ts"`
-	Payload   any       `json:"payload,omitempty"`
+	Type      BrowserEventType `json:"type"` // camera_status, telemetry, printer_state, media_created, media_deleted, alert, timelapse_status
+	CameraID  string           `json:"camera_id,omitempty"`
+	Timestamp time.Time        `json:"ts"`
+	Payload   any              `json:"payload,omitempty"`
 }

@@ -25,13 +25,22 @@ func TestBuildObjectAndBackupKeys(t *testing.T) {
 	if want := "backups/sqlite/a1cam-2026-12-19.db.zst"; backup != want {
 		t.Fatalf("got %q, want %q", backup, want)
 	}
+	if got := BuildBackupPrefix("prod/"); got != "prod/backups/sqlite/" {
+		t.Fatalf("BuildBackupPrefix = %q, want prod/backups/sqlite/", got)
+	}
+	if got := BuildCameraPrefix("prod", "a1-mini"); got != "prod/cameras/a1-mini/" {
+		t.Fatalf("BuildCameraPrefix = %q, want prod/cameras/a1-mini/", got)
+	}
+	if got := BuildCameraPrefix("", "a1-mini"); got != "cameras/a1-mini/" {
+		t.Fatalf("BuildCameraPrefix(empty prefix) = %q, want cameras/a1-mini/", got)
+	}
 
 	if _, err := BuildObjectKey("", "../escape", MediaKindSnapshots, ts, "a.jpg"); err == nil {
 		t.Fatal("expected traversal camera slug to be rejected")
 	}
 }
 
-func TestLocalStorePutGetRangeDelete(t *testing.T) {
+func TestLocalStorePutGetRangeListAndDirectoryRejection(t *testing.T) {
 	t.Parallel()
 
 	store, err := NewLocalStore(t.TempDir())
@@ -46,6 +55,12 @@ func TestLocalStorePutGetRangeDelete(t *testing.T) {
 	if err := store.Put(ctx, key, bytes.NewReader(payload), int64(len(payload)), "image/jpeg"); err != nil {
 		t.Fatalf("Put failed: %v", err)
 	}
+	if err := store.Put(ctx, "cameras/a1-mini/snapshots/2026/12/empty.jpg", bytes.NewReader(nil), 0, "image/jpeg"); err != nil {
+		t.Fatalf("Put empty failed: %v", err)
+	}
+	if err := store.Put(ctx, "backups/sqlite/a1cam-2026-12-20.db.zst", bytes.NewReader([]byte("zst")), 3, "application/zstd"); err != nil {
+		t.Fatalf("Put backup failed: %v", err)
+	}
 
 	meta, err := store.Head(ctx, key)
 	if err != nil {
@@ -55,6 +70,15 @@ func TestLocalStorePutGetRangeDelete(t *testing.T) {
 		t.Fatalf("SizeBytes = %d, want %d", meta.SizeBytes, len(payload))
 	}
 
+	// Directory targets must be rejected as ErrNotFound.
+	if _, err := store.Head(ctx, "cameras/a1-mini"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected Head on directory to return ErrNotFound, got %v", err)
+	}
+	if _, err := store.GetRange(ctx, "cameras/a1-mini", nil); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected GetRange on directory to return ErrNotFound, got %v", err)
+	}
+
+	// Explicit byte range
 	stream, err := store.GetRange(ctx, key, &ByteRange{Start: 4, End: 9})
 	if err != nil {
 		t.Fatalf("GetRange failed: %v", err)
@@ -66,6 +90,59 @@ func TestLocalStorePutGetRangeDelete(t *testing.T) {
 	}
 	if string(got) != "456789" || !stream.Partial || stream.TotalSize != 16 {
 		t.Fatalf("unexpected range result: got=%q partial=%v total=%d", string(got), stream.Partial, stream.TotalSize)
+	}
+
+	// Suffix range within bounds (bytes=-5 -> last 5 bytes)
+	stream, err = store.GetRange(ctx, key, &ByteRange{Suffix: 5})
+	if err != nil {
+		t.Fatalf("GetRange suffix failed: %v", err)
+	}
+	got, _ = io.ReadAll(stream.Body)
+	_ = stream.Body.Close()
+	if string(got) != "bcdef" || stream.RangeStart != 11 || stream.RangeEnd != 15 || !stream.Partial {
+		t.Fatalf("unexpected suffix result: got=%q stream=%+v", string(got), stream)
+	}
+
+	// Suffix range larger than total clamps to [0, total-1]
+	stream, err = store.GetRange(ctx, key, &ByteRange{Suffix: 999})
+	if err != nil {
+		t.Fatalf("GetRange large suffix failed: %v", err)
+	}
+	got, _ = io.ReadAll(stream.Body)
+	_ = stream.Body.Close()
+	if string(got) != string(payload) || stream.RangeStart != 0 || stream.RangeEnd != 15 {
+		t.Fatalf("unexpected clamped suffix result: got=%q stream=%+v", string(got), stream)
+	}
+
+	// Unsatisfiable ranges (empty object, out of bounds, inverted bounds, negative suffix)
+	if _, err := store.GetRange(ctx, "cameras/a1-mini/snapshots/2026/12/empty.jpg", &ByteRange{Suffix: 5}); !errors.Is(err, ErrRangeNotSatisfiable) {
+		t.Fatalf("expected ErrRangeNotSatisfiable on empty object suffix, got %v", err)
+	}
+	if _, err := store.GetRange(ctx, "cameras/a1-mini/snapshots/2026/12/empty.jpg", &ByteRange{Start: 0, End: 0}); !errors.Is(err, ErrRangeNotSatisfiable) {
+		t.Fatalf("expected ErrRangeNotSatisfiable on empty object start=0, got %v", err)
+	}
+	if _, err := store.GetRange(ctx, key, &ByteRange{Start: 16, End: 20}); !errors.Is(err, ErrRangeNotSatisfiable) {
+		t.Fatalf("expected ErrRangeNotSatisfiable past EOF, got %v", err)
+	}
+	if _, err := store.GetRange(ctx, key, &ByteRange{Start: 10, End: 5}); !errors.Is(err, ErrRangeNotSatisfiable) {
+		t.Fatalf("expected ErrRangeNotSatisfiable inverted range, got %v", err)
+	}
+	if _, err := store.GetRange(ctx, key, &ByteRange{Suffix: -1}); !errors.Is(err, ErrRangeNotSatisfiable) {
+		t.Fatalf("expected ErrRangeNotSatisfiable negative suffix, got %v", err)
+	}
+
+	// List with prefix filtering and normalized slash keys
+	camObjs, err := store.List(ctx, BuildCameraPrefix("", "a1-mini"))
+	if err != nil {
+		t.Fatalf("List camera prefix failed: %v", err)
+	}
+	if len(camObjs) != 2 || camObjs[0].Key != "cameras/a1-mini/snapshots/2026/12/empty.jpg" || camObjs[1].Key != key {
+		t.Fatalf("unexpected List(camera): %+v", camObjs)
+	}
+
+	missingObjs, err := store.List(ctx, "does/not/exist/")
+	if err != nil || len(missingObjs) != 0 {
+		t.Fatalf("expected empty List for missing prefix, got %+v err=%v", missingObjs, err)
 	}
 
 	if err := store.Delete(ctx, key); err != nil {

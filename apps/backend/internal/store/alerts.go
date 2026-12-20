@@ -19,6 +19,15 @@ type AlertChannel struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+// AlertRule configures per-rule enablement, threshold, and cooldown behavior.
+type AlertRule struct {
+	RuleKey        string    `json:"rule_key"`
+	Enabled        bool      `json:"enabled"`
+	ThresholdValue *float64  `json:"threshold_value,omitempty"`
+	CooldownSec    int       `json:"cooldown_sec"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
 // AlertEvent records a dispatched alert for audit history and cooldown deduplication.
 type AlertEvent struct {
 	ID        string    `json:"id"`
@@ -114,6 +123,87 @@ func (s *Store) DeleteAlertChannel(ctx context.Context, id string) error {
 	return nil
 }
 
+// ListAlertRules returns all configured alert rules ordered by rule_key.
+func (s *Store) ListAlertRules(ctx context.Context) ([]AlertRule, error) {
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT rule_key, enabled, threshold_value, cooldown_sec, updated_at
+		FROM alert_rules
+		ORDER BY rule_key ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]AlertRule, 0)
+	for rows.Next() {
+		rule, err := scanAlertRule(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rule)
+	}
+	return out, rows.Err()
+}
+
+// GetAlertRule fetches a single alert rule by key.
+func (s *Store) GetAlertRule(ctx context.Context, ruleKey string) (AlertRule, error) {
+	row := s.reader.QueryRowContext(ctx, `
+		SELECT rule_key, enabled, threshold_value, cooldown_sec, updated_at
+		FROM alert_rules
+		WHERE rule_key = ?
+	`, ruleKey)
+	return scanAlertRule(row)
+}
+
+// UpdateAlertRule updates enablement, threshold, and cooldown for an existing alert rule.
+func (s *Store) UpdateAlertRule(ctx context.Context, rule AlertRule) (AlertRule, error) {
+	en := 0
+	if rule.Enabled {
+		en = 1
+	}
+	var thresh any
+	if rule.ThresholdValue != nil {
+		thresh = *rule.ThresholdValue
+	}
+	now := time.Now().UTC()
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return AlertRule{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE alert_rules
+		SET enabled = ?, threshold_value = ?, cooldown_sec = ?, updated_at = ?
+		WHERE rule_key = ?
+	`, en, thresh, rule.CooldownSec, formatTime(now), rule.RuleKey)
+	if err != nil {
+		return AlertRule{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return AlertRule{}, err
+	}
+	if n == 0 {
+		return AlertRule{}, ErrNotFound
+	}
+
+	updated, err := scanAlertRule(tx.QueryRowContext(ctx, `
+		SELECT rule_key, enabled, threshold_value, cooldown_sec, updated_at
+		FROM alert_rules
+		WHERE rule_key = ?
+	`, rule.RuleKey))
+	if err != nil {
+		return AlertRule{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return AlertRule{}, err
+	}
+	return updated, nil
+}
+
 // RecordAlertEvent persists a sent alert event.
 func (s *Store) RecordAlertEvent(ctx context.Context, ev AlertEvent) (AlertEvent, error) {
 	if ev.ID == "" {
@@ -194,4 +284,25 @@ func scanAlertChannel(r rowScanner) (AlertChannel, error) {
 	ch.Enabled = en != 0
 	ch.CreatedAt = parseTime(created)
 	return ch, nil
+}
+
+func scanAlertRule(r rowScanner) (AlertRule, error) {
+	var rule AlertRule
+	var en int
+	var thresh sql.NullFloat64
+	var updated string
+	err := r.Scan(&rule.RuleKey, &en, &thresh, &rule.CooldownSec, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AlertRule{}, ErrNotFound
+	}
+	if err != nil {
+		return AlertRule{}, err
+	}
+	rule.Enabled = en != 0
+	if thresh.Valid {
+		v := thresh.Float64
+		rule.ThresholdValue = &v
+	}
+	rule.UpdatedAt = parseTime(updated)
+	return rule, nil
 }

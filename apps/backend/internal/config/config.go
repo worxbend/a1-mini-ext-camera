@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -45,24 +46,90 @@ type StorageConfig struct {
 
 // Config holds runtime settings for the OCI control-plane backend.
 type Config struct {
-	HTTPAddr          string
-	DataDir           string
-	Storage           StorageConfig
-	IdleGrace         time.Duration
-	OfflineGrace      time.Duration
-	MediaMTXRTSPURL   string
-	MediaMTXAPIURL    string
-	InternalMTXToken  string
-	SRTPassphrase     string
-	SRTPublicAddr     string
-	PublicURL         string
-	AdminUser         string
-	AdminPassword     string
-	SecureCookie      bool
-	BackupEnabled     bool
-	BackupKeepDays    int
-	FFmpegBin         string
-	LogLevel          string
+	HTTPAddr         string
+	DataDir          string
+	Storage          StorageConfig
+	IdleGrace        time.Duration
+	OfflineGrace     time.Duration
+	MediaMTXRTSPURL  string
+	MediaMTXAPIURL   string
+	InternalMTXToken string
+	SRTPassphrase    string
+	SRTPublicAddr    string
+	PublicURL        string
+	AdminUser        string
+	AdminPassword    string
+	SecureCookie     bool
+	TrustedProxies   []netip.Prefix
+	BackupEnabled    bool
+	BackupKeepDays   int
+	FFmpegBin        string
+	LogLevel         string
+}
+
+// DefaultTrustedProxies returns loopback and RFC1918/Docker private address ranges.
+func DefaultTrustedProxies() []netip.Prefix {
+	return []netip.Prefix{
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("::1/128"),
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("fc00::/7"),
+	}
+}
+
+// ParseTrustedProxies parses A1CAM_TRUSTED_PROXIES (empty => defaults, "none" => disabled,
+// otherwise comma-separated CIDR prefixes or single IP addresses).
+func ParseTrustedProxies(raw string) ([]netip.Prefix, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return DefaultTrustedProxies(), nil
+	}
+	if strings.EqualFold(trimmed, "none") {
+		return nil, nil
+	}
+
+	parts := strings.Split(trimmed, ",")
+	out := make([]netip.Prefix, 0, len(parts))
+	for _, part := range parts {
+		token := strings.TrimSpace(part)
+		if token == "" {
+			continue
+		}
+		if strings.Contains(token, "/") {
+			pfx, err := netip.ParsePrefix(token)
+			if err != nil {
+				return nil, fmt.Errorf("parse A1CAM_TRUSTED_PROXIES entry %q: %w", token, err)
+			}
+			out = append(out, pfx.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(token)
+		if err != nil {
+			return nil, fmt.Errorf("parse A1CAM_TRUSTED_PROXIES entry %q: %w", token, err)
+		}
+		addr = addr.Unmap()
+		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("A1CAM_TRUSTED_PROXIES contains no valid entries")
+	}
+	return out, nil
+}
+
+// IsTrustedProxy reports whether addr belongs to one of the configured trusted proxy CIDRs.
+func (c Config) IsTrustedProxy(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	unmapped := addr.Unmap()
+	for _, pfx := range c.TrustedProxies {
+		if pfx.Contains(unmapped) {
+			return true
+		}
+	}
+	return false
 }
 
 // Load reads Config from environment variables with safe defaults.
@@ -80,6 +147,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	backupKeepDays, err := envInt("A1CAM_BACKUP_KEEP_DAYS", 14)
+	if err != nil {
+		return Config{}, err
+	}
+	trustedProxies, err := ParseTrustedProxies(os.Getenv("A1CAM_TRUSTED_PROXIES"))
 	if err != nil {
 		return Config{}, err
 	}
@@ -120,6 +191,7 @@ func Load() (Config, error) {
 		AdminUser:        envOrDefault("A1CAM_ADMIN_USER", "admin"),
 		AdminPassword:    os.Getenv("A1CAM_ADMIN_PASSWORD"),
 		SecureCookie:     secureCookie,
+		TrustedProxies:   trustedProxies,
 		BackupEnabled:    envBool("A1CAM_BACKUP_ENABLED", false),
 		BackupKeepDays:   backupKeepDays,
 		FFmpegBin:        envOrDefault("A1CAM_FFMPEG_BIN", "ffmpeg"),

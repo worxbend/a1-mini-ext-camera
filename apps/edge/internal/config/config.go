@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 
@@ -128,8 +129,8 @@ func (c Config) Validate() error {
 		if strings.TrimSpace(c.Printer.Host) == "" {
 			return fmt.Errorf("printer.host is required when printer.enabled is true")
 		}
-		if strings.TrimSpace(c.Printer.Serial) == "" {
-			return fmt.Errorf("printer.serial is required when printer.enabled is true")
+		if err := ValidatePrinterSerial(c.Printer.Serial); err != nil {
+			return fmt.Errorf("printer.serial: %w", err)
 		}
 		if strings.TrimSpace(c.Printer.AccessCode) == "" {
 			return fmt.Errorf("printer.access_code (or A1CAM_PRINTER_ACCESS_CODE) is required when printer.enabled is true")
@@ -141,6 +142,21 @@ func (c Config) Validate() error {
 			if !isHexSHA256(pin) {
 				return fmt.Errorf("printer.tls_sha256 must be a 64-character hex SHA-256 fingerprint")
 			}
+		}
+	}
+	return nil
+}
+
+// ValidatePrinterSerial ensures the Bambu printer serial contains no MQTT wildcards,
+// topic separators, whitespace, or control characters so subscriptions stay pinned to
+// device/<serial>/report.
+func ValidatePrinterSerial(serial string) error {
+	if serial == "" {
+		return fmt.Errorf("must not be empty")
+	}
+	for _, r := range serial {
+		if r == '+' || r == '#' || r == '/' || unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return fmt.Errorf("contains forbidden character %q (MQTT wildcards, '/', whitespace, and control chars are rejected)", r)
 		}
 	}
 	return nil

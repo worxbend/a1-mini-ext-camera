@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -41,19 +42,26 @@ type Dependencies struct {
 
 // Server wires all REST, WebSocket, and internal MediaMTX webhook routes.
 type Server struct {
-	deps      Dependencies
-	startedAt time.Time
-	loginRL   *auth.RateLimiter
-	mux       *http.ServeMux
+	deps           Dependencies
+	startedAt      time.Time
+	loginRL        *auth.RateLimiter
+	loginAccountRL *auth.RateLimiter
+	passwordRL     *auth.RateLimiter
+	mux            *http.ServeMux
 }
 
 // NewServer constructs the full OCI control-plane HTTP handler.
 func NewServer(deps Dependencies) *Server {
+	if deps.Logger == nil {
+		deps.Logger = slog.Default()
+	}
 	s := &Server{
-		deps:      deps,
-		startedAt: time.Now().UTC(),
-		loginRL:   auth.NewRateLimiter(5, 10),
-		mux:       http.NewServeMux(),
+		deps:           deps,
+		startedAt:      time.Now().UTC(),
+		loginRL:        auth.NewRateLimiter(5, 10),
+		loginAccountRL: auth.NewRateLimiter(5, 10),
+		passwordRL:     auth.NewRateLimiter(5, 5),
+		mux:            http.NewServeMux(),
 	}
 	s.routes()
 	return s
@@ -71,6 +79,7 @@ func (s *Server) routes() {
 	// Owner auth
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.csrfGuard(s.handleLogin))
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.csrfGuard(s.handleLogout))
+	s.mux.HandleFunc("POST /api/v1/auth/password", s.csrfGuard(s.requireAuth(s.handleChangePassword)))
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.requireAuth(s.handleMe))
 
 	// Cameras & live streaming controls
@@ -87,6 +96,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/cameras/{id}/snapshot", s.csrfGuard(s.requireAuth(s.handleSnapshot)))
 	s.mux.HandleFunc("POST /api/v1/cameras/{id}/recording/start", s.csrfGuard(s.requireAuth(s.handleRecordingStart)))
 	s.mux.HandleFunc("POST /api/v1/cameras/{id}/recording/stop", s.csrfGuard(s.requireAuth(s.handleRecordingStop)))
+	s.mux.HandleFunc("POST /api/v1/cameras/{id}/timelapse/start", s.csrfGuard(s.requireAuth(s.handleStartTimelapse)))
+	s.mux.HandleFunc("POST /api/v1/cameras/{id}/timelapse/stop", s.csrfGuard(s.requireAuth(s.handleStopTimelapse)))
 
 	// Media gallery & same-origin Oracle Object Storage HTTP Range proxy
 	s.mux.HandleFunc("GET /api/v1/media", s.requireAuth(s.handleListMedia))
@@ -95,12 +106,17 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PATCH /api/v1/media/{id}", s.csrfGuard(s.requireAuth(s.handlePatchMedia)))
 	s.mux.HandleFunc("DELETE /api/v1/media/{id}", s.csrfGuard(s.requireAuth(s.handleDeleteMedia)))
 
+	// Admin operations
+	s.mux.HandleFunc("POST /api/v1/admin/backup", s.csrfGuard(s.requireAuth(s.handleTriggerBackup)))
+
 	// Alerts
 	s.mux.HandleFunc("GET /api/v1/alerts/channels", s.requireAuth(s.handleListAlertChannels))
 	s.mux.HandleFunc("POST /api/v1/alerts/channels", s.csrfGuard(s.requireAuth(s.handleCreateAlertChannel)))
 	s.mux.HandleFunc("PATCH /api/v1/alerts/channels/{id}", s.csrfGuard(s.requireAuth(s.handleUpdateAlertChannel)))
 	s.mux.HandleFunc("DELETE /api/v1/alerts/channels/{id}", s.csrfGuard(s.requireAuth(s.handleDeleteAlertChannel)))
 	s.mux.HandleFunc("POST /api/v1/alerts/channels/{id}/test", s.csrfGuard(s.requireAuth(s.handleTestAlertChannel)))
+	s.mux.HandleFunc("GET /api/v1/alerts/rules", s.requireAuth(s.handleListAlertRules))
+	s.mux.HandleFunc("PATCH /api/v1/alerts/rules/{rule_key}", s.csrfGuard(s.requireAuth(s.handleUpdateAlertRule)))
 	s.mux.HandleFunc("GET /api/v1/alerts/events", s.requireAuth(s.handleListAlertEvents))
 
 	// Realtime WebSockets
@@ -110,6 +126,14 @@ func (s *Server) routes() {
 
 	// Internal MediaMTX auth webhook (private Docker network only)
 	s.mux.HandleFunc("POST /internal/mediamtx/auth", s.handleMediaMTXAuth)
+}
+
+func (s *Server) cameraRuntime(camID string) hub.CameraRuntime {
+	rt := s.deps.Hub.Runtime(camID)
+	if s.deps.Media != nil {
+		rt.ActiveTimelapse = s.deps.Media.ActiveTimelapse(camID)
+	}
+	return rt
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -174,12 +198,68 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) csrfGuard(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if site := r.Header.Get("Sec-Fetch-Site"); site == "cross-site" {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-site request blocked"})
-			return
+		if site := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); site != "" {
+			if !strings.EqualFold(site, "same-origin") {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request blocked"})
+				return
+			}
 		}
+
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if !s.isAllowedOrigin(r, origin) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "origin mismatch blocked"})
+				return
+			}
+		}
+
 		next(w, r)
 	}
+}
+
+func (s *Server) isAllowedOrigin(r *http.Request, rawOrigin string) bool {
+	if strings.EqualFold(rawOrigin, "null") {
+		return false
+	}
+	u, err := url.Parse(rawOrigin)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false
+	}
+	if u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	origScheme := strings.ToLower(u.Scheme)
+	origHost := strings.ToLower(u.Host)
+	if origScheme != "http" && origScheme != "https" {
+		return false
+	}
+
+	if pub := strings.TrimSpace(s.deps.Config.PublicURL); pub != "" {
+		if pu, err := url.Parse(pub); err == nil && pu.Scheme != "" && pu.Host != "" {
+			if strings.EqualFold(pu.Scheme, origScheme) && strings.EqualFold(pu.Host, origHost) {
+				return true
+			}
+		}
+	}
+
+	effScheme := s.effectiveRequestScheme(r)
+	effHost := strings.ToLower(strings.TrimSpace(r.Host))
+	return effHost != "" && origScheme == effScheme && origHost == effHost
+}
+
+func (s *Server) effectiveRequestScheme(r *http.Request) string {
+	if s.isTrustedProxyRequest(r) {
+		if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
+			first, _, _ := strings.Cut(proto, ",")
+			p := strings.ToLower(strings.TrimSpace(first))
+			if p == "http" || p == "https" {
+				return p
+			}
+		}
+	}
+	if r.TLS != nil {
+		return "https"
+	}
+	return "http"
 }
 
 func currentUser(r *http.Request) store.User {

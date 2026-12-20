@@ -90,11 +90,20 @@ func (s *Store) CreateCamera(ctx context.Context, name, slug, tokenHash string) 
 		CreatedAt:       time.Now().UTC(),
 	}
 
-	pJSON, _ := json.Marshal(cam.Profile)
-	cJSON, _ := json.Marshal(cam.Controls)
-	tJSON, _ := json.Marshal(cam.TimelapseConfig)
+	pJSON, err := json.Marshal(cam.Profile)
+	if err != nil {
+		return Camera{}, fmt.Errorf("marshal camera profile: %w", err)
+	}
+	cJSON, err := json.Marshal(cam.Controls)
+	if err != nil {
+		return Camera{}, fmt.Errorf("marshal camera controls: %w", err)
+	}
+	tJSON, err := json.Marshal(cam.TimelapseConfig)
+	if err != nil {
+		return Camera{}, fmt.Errorf("marshal camera timelapse_config: %w", err)
+	}
 
-	_, err := s.writer.ExecContext(ctx, `
+	_, err = s.writer.ExecContext(ctx, `
 		INSERT INTO cameras(id, slug, name, token_hash, mode, profile_json, controls_json, timelapse_config_json, created_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, cam.ID, cam.Slug, cam.Name, cam.TokenHash, string(cam.Mode), string(pJSON), string(cJSON), string(tJSON), formatTime(cam.CreatedAt))
@@ -233,9 +242,15 @@ func scanCamera(r rowScanner) (Camera, error) {
 		return Camera{}, err
 	}
 	cam.Mode = protocol.StreamMode(mode)
-	_ = json.Unmarshal([]byte(pJSON), &cam.Profile)
-	_ = json.Unmarshal([]byte(cJSON), &cam.Controls)
-	_ = json.Unmarshal([]byte(tJSON), &cam.TimelapseConfig)
+	if err := json.Unmarshal([]byte(pJSON), &cam.Profile); err != nil {
+		return Camera{}, fmt.Errorf("unmarshal camera profile: %w", err)
+	}
+	if err := json.Unmarshal([]byte(cJSON), &cam.Controls); err != nil {
+		return Camera{}, fmt.Errorf("unmarshal camera controls: %w", err)
+	}
+	if err := json.Unmarshal([]byte(tJSON), &cam.TimelapseConfig); err != nil {
+		return Camera{}, fmt.Errorf("unmarshal camera timelapse_config: %w", err)
+	}
 	cam.CreatedAt = parseTime(created)
 	if lastSeen.Valid && lastSeen.String != "" {
 		t := parseTime(lastSeen.String)

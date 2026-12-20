@@ -1,7 +1,7 @@
 FROM golang:1.26-alpine AS builder
 
 WORKDIR /src
-COPY go.work ./
+COPY go.work* ./
 COPY pkg/protocol/go.mod ./pkg/protocol/
 COPY apps/backend/go.mod apps/backend/go.sum ./apps/backend/
 COPY apps/edge/go.mod apps/edge/go.sum ./apps/edge/
@@ -18,7 +18,7 @@ FROM alpine:3.21
 
 RUN apk add --no-cache ca-certificates ffmpeg tzdata && \
     adduser -D -u 10001 a1cam && \
-    mkdir -p /data/db /data/staging && \
+    mkdir -p /data/db /data/staging/recordings /data/staging/timelapses /data/staging/tmp && \
     chown -R a1cam:a1cam /data
 
 COPY --from=builder /out/a1cam-backend /usr/local/bin/a1cam-backend

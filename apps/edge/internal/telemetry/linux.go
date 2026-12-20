@@ -14,14 +14,23 @@ import (
 // CollectLinux reads host thermal, vcgencmd throttling, Wi-Fi RSSI/SSID, load, memory, and uptime metrics.
 // Missing files or commands on non-Pi dev hosts degrade gracefully to zero values.
 func CollectLinux() protocol.PiTelemetry {
+	return CollectLinuxContext(context.Background())
+}
+
+// CollectLinuxContext reads host metrics while honoring ctx cancellation for external commands
+// (vcgencmd and iwgetid). Missing files or commands on non-Pi dev hosts degrade gracefully.
+func CollectLinuxContext(ctx context.Context) protocol.PiTelemetry {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var t protocol.PiTelemetry
 	t.CPUTempC = readThermalZoneC("/sys/class/thermal/thermal_zone0/temp")
 	t.Load1m = readLoad1m("/proc/loadavg")
 	t.UptimeSec = readUptimeSec("/proc/uptime")
 	t.MemUsedMB, t.MemTotalMB = readMemInfoMB("/proc/meminfo")
-	t.ThrottledFlags, t.UnderVoltage, t.ThrottledNow = readVcgencmdThrottled()
+	t.ThrottledFlags, t.UnderVoltage, t.ThrottledNow = readVcgencmdThrottled(ctx)
 	t.WiFiRSSIdBm = readProcWirelessRSSI("/proc/net/wireless")
-	t.WiFiSSID = readWiFiSSID()
+	t.WiFiSSID = readWiFiSSID(ctx)
 	return t
 }
 
@@ -59,8 +68,11 @@ func ParseProcWirelessRSSI(content string) int {
 	return 0
 }
 
-func readVcgencmdThrottled() (uint32, bool, bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+func readVcgencmdThrottled(parent context.Context) (uint32, bool, bool) {
+	if parent.Err() != nil {
+		return 0, false, false
+	}
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "vcgencmd", "get_throttled").Output()
 	if err != nil {
@@ -77,8 +89,11 @@ func readProcWirelessRSSI(path string) int {
 	return ParseProcWirelessRSSI(string(b))
 }
 
-func readWiFiSSID() string {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+func readWiFiSSID(parent context.Context) string {
+	if parent.Err() != nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "iwgetid", "-r").Output()
 	if err != nil {

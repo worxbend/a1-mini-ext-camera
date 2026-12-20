@@ -13,6 +13,9 @@ import (
 // ErrNotFound is returned when an object key does not exist in the MediaStore.
 var ErrNotFound = errors.New("storage: object not found")
 
+// ErrRangeNotSatisfiable is returned when a requested byte range cannot be satisfied for the object size.
+var ErrRangeNotSatisfiable = errors.New("storage: range not satisfiable")
+
 // MediaKind classifies durable objects stored under a camera prefix.
 type MediaKind string
 
@@ -30,11 +33,13 @@ type ObjectMeta struct {
 	LastModified time.Time
 }
 
-// ByteRange represents an inclusive HTTP byte range [Start, End].
-// When End < 0, the read continues through the last byte of the object.
+// ByteRange represents an HTTP byte range request.
+// When Suffix > 0, it requests the last Suffix bytes of the object (RFC 9110 bytes=-N).
+// Otherwise it represents an inclusive HTTP byte range [Start, End], where End < 0 reads to EOF.
 type ByteRange struct {
-	Start int64
-	End   int64
+	Start  int64
+	End    int64
+	Suffix int64
 }
 
 // ObjectStream carries object content and metadata returned by GetRange.
@@ -55,6 +60,7 @@ type MediaStore interface {
 	GetRange(ctx context.Context, key string, br *ByteRange) (*ObjectStream, error)
 	Head(ctx context.Context, key string) (ObjectMeta, error)
 	Delete(ctx context.Context, key string) error
+	List(ctx context.Context, prefix string) ([]ObjectMeta, error)
 }
 
 // BuildObjectKey formats a canonical key:
@@ -80,8 +86,28 @@ func BuildObjectKey(prefix, cameraSlug string, kind MediaKind, ts time.Time, fil
 // [prefix/]backups/sqlite/a1cam-<YYYY-MM-DD>.db.zst
 func BuildBackupKey(prefix string, ts time.Time) string {
 	name := fmt.Sprintf("a1cam-%s.db.zst", ts.UTC().Format("2006-01-02"))
+	return BuildBackupPrefix(prefix) + name
+}
+
+// BuildBackupPrefix formats the prefix under which SQLite backups are stored:
+// [prefix/]backups/sqlite/
+func BuildBackupPrefix(prefix string) string {
 	if p := strings.Trim(strings.TrimSpace(prefix), "/"); p != "" {
-		return path.Join(p, "backups", "sqlite", name)
+		return path.Join(p, "backups", "sqlite") + "/"
 	}
-	return path.Join("backups", "sqlite", name)
+	return "backups/sqlite/"
+}
+
+// BuildCameraPrefix formats the prefix under which a camera's media objects are stored:
+// [prefix/]cameras/<cameraSlug>/
+func BuildCameraPrefix(prefix, cameraSlug string) string {
+	slug := strings.Trim(strings.TrimSpace(cameraSlug), "/")
+	parts := []string{"cameras"}
+	if slug != "" {
+		parts = append(parts, slug)
+	}
+	if p := strings.Trim(strings.TrimSpace(prefix), "/"); p != "" {
+		parts = append([]string{p}, parts...)
+	}
+	return path.Join(parts...) + "/"
 }

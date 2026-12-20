@@ -25,6 +25,19 @@ import (
 	"github.com/worxbend/a1-mini-ext-camera/pkg/protocol"
 )
 
+const (
+	defaultPingInterval       = 15 * time.Second
+	defaultPongTimeout        = 5 * time.Second
+	defaultBaseBackoff        = time.Second
+	defaultMaxBackoff         = 30 * time.Second
+	defaultCaptureConcurrency = 2
+	maxControlQueueLen        = 64
+	defaultThermalHotSamples  = 3
+	defaultThermalCoolSamples = 3
+	defaultThermalCooldown    = 30 * time.Second
+	thermalCoolHysteresisC    = 2.0
+)
+
 // CameraController abstracts camera.Supervisor for clean agent testing.
 type CameraController interface {
 	StartStream(ctx context.Context, cmd protocol.StartStreamCommand, onState func(protocol.StreamStatus, string)) error
@@ -40,15 +53,35 @@ type Agent struct {
 	cfg           config.Config
 	cam           CameraController
 	httpClient    *http.Client
-	collectMetric func() protocol.PiTelemetry
+	collectMetric func(context.Context) protocol.PiTelemetry
 	logger        *slog.Logger
 
-	mu             sync.Mutex
-	conn           *websocket.Conn
-	writeMu        sync.Mutex
-	profile        protocol.StreamProfile
-	controls       protocol.CameraControls
-	thermalStepped bool
+	pingInterval       time.Duration
+	pongTimeout        time.Duration
+	baseBackoff        time.Duration
+	maxBackoff         time.Duration
+	telemetryInterval  time.Duration
+	captureConcurrency int
+	thermalHotSamples  int
+	thermalCoolSamples int
+	thermalCooldown    time.Duration
+	now                func() time.Time
+	onBackoff          func(time.Duration) // optional test hook
+
+	// streamMu serializes camera stream mutations (start/stop/update/thermal step-down/restore)
+	// so concurrent control commands and thermal transitions never race.
+	streamMu sync.Mutex
+
+	mu               sync.Mutex
+	conn             *websocket.Conn
+	sessCtx          context.Context
+	writeMu          sync.Mutex
+	profile          protocol.StreamProfile
+	controls         protocol.CameraControls
+	thermalStepped   bool
+	thermalSteppedAt time.Time
+	hotStreak        int
+	coolStreak       int
 }
 
 // New constructs a Pi edge Agent.
@@ -57,33 +90,61 @@ func New(version string, cfg config.Config, cam CameraController, logger *slog.L
 	if !ok {
 		prof, _ = protocol.PresetProfile("1080p15")
 	}
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	return &Agent{
-		version:       version,
-		cfg:           cfg,
-		cam:           cam,
-		httpClient:    &http.Client{Timeout: 15 * time.Second},
-		collectMetric: telemetry.CollectLinux,
-		logger:        logger,
-		profile:       prof,
-		controls:      cfg.Camera.Controls,
+		version:            version,
+		cfg:                cfg,
+		cam:                cam,
+		httpClient:         &http.Client{Timeout: 15 * time.Second},
+		collectMetric:      telemetry.CollectLinuxContext,
+		logger:             logger,
+		pingInterval:       defaultPingInterval,
+		pongTimeout:        defaultPongTimeout,
+		baseBackoff:        defaultBaseBackoff,
+		maxBackoff:         defaultMaxBackoff,
+		telemetryInterval:  time.Duration(max(cfg.Telemetry.IntervalSec, 1)) * time.Second,
+		captureConcurrency: defaultCaptureConcurrency,
+		thermalHotSamples:  defaultThermalHotSamples,
+		thermalCoolSamples: defaultThermalCoolSamples,
+		thermalCooldown:    defaultThermalCooldown,
+		now:                time.Now,
+		profile:            prof,
+		controls:           cfg.Camera.Controls,
 	}
 }
 
 // Run maintains the WSS connection with jittered exponential backoff until ctx is cancelled.
 func (a *Agent) Run(ctx context.Context) {
-	backoff := time.Second
+	base := a.baseBackoff
+	if base <= 0 {
+		base = defaultBaseBackoff
+	}
+	maxB := a.maxBackoff
+	if maxB < base {
+		maxB = defaultMaxBackoff
+	}
+
+	backoff := base
 	for {
 		if ctx.Err() != nil {
-			a.cam.StopStream()
+			a.stopStreamSafe()
 			return
 		}
-		err := a.connectAndServe(ctx)
-		a.cam.StopStream()
+		helloDone, err := a.connectAndServe(ctx)
+		a.stopStreamSafe()
 		if ctx.Err() != nil {
 			return
+		}
+		if helloDone {
+			backoff = base
 		}
 		if err != nil {
 			a.logger.Warn("backend WSS disconnected, will reconnect", "error", err, "backoff", backoff.String())
+		}
+		if a.onBackoff != nil {
+			a.onBackoff(backoff)
 		}
 		jitter := time.Duration(rand.Int64N(int64(backoff/2 + 1)))
 		select {
@@ -91,8 +152,14 @@ func (a *Agent) Run(ctx context.Context) {
 			return
 		case <-time.After(backoff + jitter):
 		}
-		backoff = min(backoff*2, 30*time.Second)
+		backoff = min(backoff*2, maxB)
 	}
+}
+
+func (a *Agent) stopStreamSafe() {
+	a.streamMu.Lock()
+	defer a.streamMu.Unlock()
+	a.cam.StopStream()
 }
 
 // SendPrinterState forwards a normalized Bambu Lab A1 mini telemetry snapshot to OCI.
@@ -100,31 +167,44 @@ func (a *Agent) SendPrinterState(state protocol.PrinterState) {
 	_ = a.sendEnvelope(protocol.TypePrinterState, "", state)
 }
 
-func (a *Agent) connectAndServe(ctx context.Context) error {
+func (a *Agent) connectAndServe(ctx context.Context) (helloDone bool, err error) {
 	wsURL, err := buildWSURL(a.cfg.Backend.URL, "/agent/v1/ws")
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	conn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+	conn, resp, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
 		HTTPHeader: http.Header{
 			"Authorization": []string{"Bearer " + a.cfg.Backend.Token},
 		},
 	})
 	cancel()
-	if err != nil {
-		return fmt.Errorf("dial %s: %w", wsURL, err)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
 	}
-	defer func() { _ = conn.CloseNow() }()
+	if err != nil {
+		return false, fmt.Errorf("dial %s: %w", wsURL, err)
+	}
+
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	ctrlQ := newControlQueue()
 
 	a.mu.Lock()
 	a.conn = conn
+	a.sessCtx = sessCtx
 	a.mu.Unlock()
+
 	defer func() {
+		sessCancel()
+		ctrlQ.close()
+		_ = conn.CloseNow()
+		wg.Wait()
 		a.mu.Lock()
 		if a.conn == conn {
 			a.conn = nil
+			a.sessCtx = nil
 		}
 		a.mu.Unlock()
 	}()
@@ -137,30 +217,78 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 		CameraModel:  "M12-CSI",
 		PrinterBound: a.cfg.Printer.Enabled,
 	}); err != nil {
-		return err
+		return false, err
 	}
+	helloDone = true
 	a.logger.Info("connected to OCI backend WSS", "url", wsURL)
 
-	sessCtx, sessCancel := context.WithCancel(ctx)
-	defer sessCancel()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		a.telemetryLoop(sessCtx, sessCancel)
+	}()
 
-	go a.telemetryLoop(sessCtx)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		a.pingLoop(sessCtx, sessCancel, conn)
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		a.controlWorker(sessCtx, ctrlQ)
+	}()
+
+	capLimit := a.captureConcurrency
+	if capLimit <= 0 {
+		capLimit = defaultCaptureConcurrency
+	}
+	captureSem := make(chan struct{}, capLimit)
 
 	for {
 		_, data, err := conn.Read(sessCtx)
 		if err != nil {
-			return err
+			return helloDone, err
 		}
 		var env protocol.Envelope
 		if err := json.Unmarshal(data, &env); err != nil {
 			continue
 		}
-		go a.handleCommand(sessCtx, env)
+
+		switch env.Type {
+		case protocol.TypeStartStream, protocol.TypeStopStream, protocol.TypeUpdateControls:
+			ctrlQ.push(env)
+
+		case protocol.TypeCaptureFrame:
+			select {
+			case captureSem <- struct{}{}:
+				wg.Add(1)
+				go func(e protocol.Envelope) {
+					defer wg.Done()
+					defer func() { <-captureSem }()
+					a.handleCaptureFrame(sessCtx, e)
+				}(env)
+			default:
+				_ = a.sendEnvelope(protocol.TypeFrameResult, env.RequestID, protocol.FrameResultPayload{
+					Status: protocol.FrameResultError,
+					Detail: "capture queue busy",
+				})
+			}
+		}
 	}
 }
 
-func (a *Agent) telemetryLoop(ctx context.Context) {
-	interval := time.Duration(max(a.cfg.Telemetry.IntervalSec, 1)) * time.Second
+func (a *Agent) pingLoop(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn) {
+	interval := a.pingInterval
+	if interval <= 0 {
+		interval = defaultPingInterval
+	}
+	timeout := a.pongTimeout
+	if timeout <= 0 {
+		timeout = defaultPongTimeout
+	}
+
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -169,44 +297,197 @@ func (a *Agent) telemetryLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			m := a.collectMetric()
+			pingCtx, pingCancel := context.WithTimeout(ctx, timeout)
+			err := conn.Ping(pingCtx)
+			pingCancel()
+			if err != nil {
+				if ctx.Err() == nil {
+					a.logger.Warn("backend WSS keepalive ping failed, closing session", "error", err)
+					cancel()
+				}
+				return
+			}
+		}
+	}
+}
+
+func (a *Agent) telemetryLoop(ctx context.Context, cancel context.CancelFunc) {
+	interval := a.telemetryInterval
+	if interval <= 0 {
+		interval = time.Duration(max(a.cfg.Telemetry.IntervalSec, 1)) * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m := a.collectMetric(ctx)
+			if ctx.Err() != nil {
+				return
+			}
 			if cmd, active := a.cam.ActiveCommand(); active {
 				m.StreamBitrateK = cmd.Profile.BitrateKbps
 				m.StreamFPS = float64(cmd.Profile.FPS)
 			}
 			a.checkThermalGuardrail(ctx, m)
-			_ = a.sendEnvelope(protocol.TypeTelemetry, "", m)
-		}
-	}
-}
-
-func (a *Agent) checkThermalGuardrail(ctx context.Context, m protocol.PiTelemetry) {
-	if m.CPUTempC <= 0 {
-		return
-	}
-	a.mu.Lock()
-	alreadyStepped := a.thermalStepped
-	if m.CPUTempC < a.cfg.Thermal.WarnTempC {
-		a.thermalStepped = false
-	}
-	a.mu.Unlock()
-
-	if m.CPUTempC >= a.cfg.Thermal.StepDownTempC && !alreadyStepped {
-		if activeCmd, streaming := a.cam.ActiveCommand(); streaming {
-			lowProf, _ := protocol.PresetProfile("480p15")
-			if activeCmd.Profile.Width > lowProf.Width {
-				a.mu.Lock()
-				a.thermalStepped = true
-				a.mu.Unlock()
-				a.logger.Warn("thermal step-down triggered on passively cooled Pi Zero 2 W", "cpu_temp_c", m.CPUTempC)
-				activeCmd.Profile = lowProf
-				_ = a.cam.StartStream(ctx, activeCmd, a.emitStreamState)
+			if err := a.sendEnvelope(protocol.TypeTelemetry, "", m); err != nil {
+				if ctx.Err() == nil {
+					a.logger.Warn("telemetry write failed, closing session", "error", err)
+					cancel()
+				}
+				return
 			}
 		}
 	}
 }
 
-func (a *Agent) handleCommand(ctx context.Context, env protocol.Envelope) {
+func (a *Agent) controlWorker(ctx context.Context, q *controlQueue) {
+	for {
+		env, ok := q.pop(ctx)
+		if !ok {
+			return
+		}
+		a.handleControlCommand(ctx, env)
+	}
+}
+
+func (a *Agent) checkThermalGuardrail(ctx context.Context, m protocol.PiTelemetry) {
+	if m.CPUTempC <= 0 && !m.ThrottledNow {
+		return
+	}
+
+	hotRequired := a.thermalHotSamples
+	if hotRequired <= 0 {
+		hotRequired = defaultThermalHotSamples
+	}
+	coolRequired := a.thermalCoolSamples
+	if coolRequired <= 0 {
+		coolRequired = defaultThermalCoolSamples
+	}
+
+	isHot := m.ThrottledNow || (m.CPUTempC > 0 && m.CPUTempC >= a.cfg.Thermal.StepDownTempC)
+	coolThreshold := a.cfg.Thermal.WarnTempC - thermalCoolHysteresisC
+	isCool := !m.ThrottledNow && m.CPUTempC > 0 && m.CPUTempC <= coolThreshold
+
+	a.streamMu.Lock()
+	defer a.streamMu.Unlock()
+
+	a.mu.Lock()
+	stepped := a.thermalStepped
+	if !stepped {
+		a.coolStreak = 0
+		if isHot {
+			a.hotStreak++
+		} else {
+			a.hotStreak = 0
+		}
+		shouldStepDown := a.hotStreak >= hotRequired
+		a.mu.Unlock()
+
+		if !shouldStepDown {
+			return
+		}
+		activeCmd, streaming := a.cam.ActiveCommand()
+		if !streaming {
+			return
+		}
+		lowProf, _ := protocol.PresetProfile("480p15")
+		if !profileExceeds(activeCmd.Profile, lowProf) {
+			return
+		}
+
+		stepCmd := activeCmd
+		stepCmd.Profile = lowProf
+		if err := a.cam.StartStream(ctx, stepCmd, a.emitStreamState); err != nil {
+			a.logger.Warn("thermal step-down failed to restart stream", "cpu_temp_c", m.CPUTempC, "throttled", m.ThrottledNow, "error", err)
+			return
+		}
+
+		a.mu.Lock()
+		a.thermalStepped = true
+		a.thermalSteppedAt = a.now()
+		a.hotStreak = 0
+		a.coolStreak = 0
+		a.mu.Unlock()
+		a.logger.Warn("thermal step-down triggered on passively cooled Pi Zero 2 W",
+			"cpu_temp_c", m.CPUTempC,
+			"throttled_now", m.ThrottledNow,
+			"profile", lowProf.Preset,
+		)
+		return
+	}
+
+	// Currently stepped down: require consecutive cool samples AND cooldown before restoring.
+	a.hotStreak = 0
+	if !isCool {
+		a.coolStreak = 0
+		a.mu.Unlock()
+		return
+	}
+	a.coolStreak++
+	cooldownElapsed := a.now().Sub(a.thermalSteppedAt) >= a.thermalCooldown
+	shouldRecover := a.coolStreak >= coolRequired && cooldownElapsed
+	desiredProfile := a.profile
+	desiredControls := a.controls
+	a.mu.Unlock()
+
+	if !shouldRecover {
+		return
+	}
+
+	activeCmd, streaming := a.cam.ActiveCommand()
+	if !streaming {
+		a.mu.Lock()
+		a.thermalStepped = false
+		a.coolStreak = 0
+		a.hotStreak = 0
+		a.mu.Unlock()
+		a.logger.Info("thermal guardrail cleared while idle", "cpu_temp_c", m.CPUTempC)
+		return
+	}
+
+	if activeCmd.Profile != desiredProfile || activeCmd.Controls != desiredControls {
+		restoreCmd := activeCmd
+		restoreCmd.Profile = desiredProfile
+		restoreCmd.Controls = desiredControls
+		if err := a.cam.StartStream(ctx, restoreCmd, a.emitStreamState); err != nil {
+			a.logger.Warn("thermal recovery failed to restore desired profile", "cpu_temp_c", m.CPUTempC, "error", err)
+			return
+		}
+	}
+
+	a.mu.Lock()
+	a.thermalStepped = false
+	a.coolStreak = 0
+	a.hotStreak = 0
+	a.mu.Unlock()
+	a.logger.Info("thermal guardrail cleared, restored desired stream profile",
+		"cpu_temp_c", m.CPUTempC,
+		"profile", desiredProfile.Preset,
+	)
+}
+
+func profileExceeds(p, limit protocol.StreamProfile) bool {
+	pPixelRate := int64(p.Width) * int64(p.Height) * int64(p.FPS)
+	limitPixelRate := int64(limit.Width) * int64(limit.Height) * int64(limit.FPS)
+	return pPixelRate > limitPixelRate || p.BitrateKbps > limit.BitrateKbps
+}
+
+func clampProfileForThermal(desired protocol.StreamProfile, thermalStepped bool) protocol.StreamProfile {
+	if !thermalStepped {
+		return desired
+	}
+	lowProf, _ := protocol.PresetProfile("480p15")
+	if profileExceeds(desired, lowProf) {
+		return lowProf
+	}
+	return desired
+}
+
+func (a *Agent) handleControlCommand(ctx context.Context, env protocol.Envelope) {
 	switch env.Type {
 	case protocol.TypeStartStream:
 		var cmd protocol.StartStreamCommand
@@ -214,15 +495,32 @@ func (a *Agent) handleCommand(ctx context.Context, env protocol.Envelope) {
 			_ = a.sendEnvelope(protocol.TypeError, env.RequestID, protocol.ErrorPayload{Code: "bad_payload", Message: err.Error()})
 			return
 		}
+
+		a.streamMu.Lock()
+		defer a.streamMu.Unlock()
+
 		a.mu.Lock()
 		a.profile = cmd.Profile
 		a.controls = cmd.Controls
+		stepped := a.thermalStepped
 		a.mu.Unlock()
-		if err := a.cam.StartStream(ctx, cmd, a.emitStreamState); err != nil {
+
+		effectiveCmd := cmd
+		effectiveCmd.Profile = clampProfileForThermal(cmd.Profile, stepped)
+		if stepped && effectiveCmd.Profile != cmd.Profile {
+			a.logger.Info("clamped start_stream profile due to active thermal guardrail",
+				"desired_preset", cmd.Profile.Preset,
+				"active_preset", effectiveCmd.Profile.Preset,
+			)
+		}
+		if err := a.cam.StartStream(ctx, effectiveCmd, a.emitStreamState); err != nil {
 			a.emitStreamState(protocol.StreamStatusError, err.Error())
 		}
 
 	case protocol.TypeStopStream:
+		a.streamMu.Lock()
+		defer a.streamMu.Unlock()
+
 		a.cam.StopStream()
 		a.emitStreamState(protocol.StreamStatusIdle, "")
 
@@ -231,48 +529,61 @@ func (a *Agent) handleCommand(ctx context.Context, env protocol.Envelope) {
 		if err := env.DecodePayload(&upd); err != nil {
 			return
 		}
+
+		a.streamMu.Lock()
+		defer a.streamMu.Unlock()
+
 		a.mu.Lock()
 		a.profile = upd.Profile
 		a.controls = upd.Controls
+		stepped := a.thermalStepped
 		a.mu.Unlock()
+
 		if activeCmd, streaming := a.cam.ActiveCommand(); streaming {
-			activeCmd.Profile = upd.Profile
+			activeCmd.Profile = clampProfileForThermal(upd.Profile, stepped)
 			activeCmd.Controls = upd.Controls
+			if stepped && activeCmd.Profile != upd.Profile {
+				a.logger.Info("clamped update_controls profile due to active thermal guardrail",
+					"desired_preset", upd.Profile.Preset,
+					"active_preset", activeCmd.Profile.Preset,
+				)
+			}
 			if err := a.cam.StartStream(ctx, activeCmd, a.emitStreamState); err != nil {
 				a.emitStreamState(protocol.StreamStatusError, err.Error())
 			}
 		}
-
-	case protocol.TypeCaptureFrame:
-		var cmd protocol.CaptureFrameCommand
-		if err := env.DecodePayload(&cmd); err != nil {
-			return
-		}
-		jpegBytes, err := a.cam.CaptureStill(ctx, cmd.Controls)
-		if errors.Is(err, camera.ErrBusyStreaming) {
-			_ = a.sendEnvelope(protocol.TypeFrameResult, env.RequestID, protocol.FrameResultPayload{
-				Status: "busy_streaming",
-				Detail: err.Error(),
-			})
-			return
-		}
-		if err != nil {
-			_ = a.sendEnvelope(protocol.TypeFrameResult, env.RequestID, protocol.FrameResultPayload{
-				Status: "error",
-				Detail: err.Error(),
-			})
-			return
-		}
-		if err := a.uploadFrame(ctx, cmd.UploadToken, jpegBytes); err != nil {
-			a.logger.Warn("frame upload failed", "error", err)
-			_ = a.sendEnvelope(protocol.TypeFrameResult, env.RequestID, protocol.FrameResultPayload{
-				Status: "error",
-				Detail: err.Error(),
-			})
-			return
-		}
-		_ = a.sendEnvelope(protocol.TypeFrameResult, env.RequestID, protocol.FrameResultPayload{Status: "uploaded"})
 	}
+}
+
+func (a *Agent) handleCaptureFrame(ctx context.Context, env protocol.Envelope) {
+	var cmd protocol.CaptureFrameCommand
+	if err := env.DecodePayload(&cmd); err != nil {
+		return
+	}
+	jpegBytes, err := a.cam.CaptureStill(ctx, cmd.Controls)
+	if errors.Is(err, camera.ErrBusyStreaming) {
+		_ = a.sendEnvelope(protocol.TypeFrameResult, env.RequestID, protocol.FrameResultPayload{
+			Status: protocol.FrameResultBusyStreaming,
+			Detail: err.Error(),
+		})
+		return
+	}
+	if err != nil {
+		_ = a.sendEnvelope(protocol.TypeFrameResult, env.RequestID, protocol.FrameResultPayload{
+			Status: protocol.FrameResultError,
+			Detail: err.Error(),
+		})
+		return
+	}
+	if err := a.uploadFrame(ctx, cmd.UploadToken, jpegBytes); err != nil {
+		a.logger.Warn("frame upload failed", "error", err)
+		_ = a.sendEnvelope(protocol.TypeFrameResult, env.RequestID, protocol.FrameResultPayload{
+			Status: protocol.FrameResultError,
+			Detail: err.Error(),
+		})
+		return
+	}
+	_ = a.sendEnvelope(protocol.TypeFrameResult, env.RequestID, protocol.FrameResultPayload{Status: protocol.FrameResultUploaded})
 }
 
 func (a *Agent) emitStreamState(status protocol.StreamStatus, detail string) {
@@ -306,9 +617,16 @@ func (a *Agent) uploadFrame(ctx context.Context, uploadToken string, jpegBytes [
 func (a *Agent) sendEnvelope(msgType protocol.MessageType, requestID string, payload any) error {
 	a.mu.Lock()
 	conn := a.conn
+	baseCtx := a.sessCtx
 	a.mu.Unlock()
 	if conn == nil {
 		return errors.New("not connected")
+	}
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if err := baseCtx.Err(); err != nil {
+		return err
 	}
 	env, err := protocol.NewEnvelope(msgType, requestID, payload)
 	if err != nil {
@@ -320,7 +638,7 @@ func (a *Agent) sendEnvelope(msgType protocol.MessageType, requestID string, pay
 	}
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
 	defer cancel()
 	return conn.Write(ctx, websocket.MessageText, b)
 }
@@ -340,4 +658,74 @@ func buildWSURL(backendHTTPURL, path string) (string, error) {
 	}
 	u.Path = strings.TrimRight(u.Path, "/") + path
 	return u.String(), nil
+}
+
+// controlQueue serializes stream-control commands while coalescing consecutive duplicates.
+type controlQueue struct {
+	mu     sync.Mutex
+	items  []protocol.Envelope
+	notify chan struct{}
+	closed bool
+}
+
+func newControlQueue() *controlQueue {
+	return &controlQueue{
+		notify: make(chan struct{}, 1),
+	}
+}
+
+func (q *controlQueue) push(env protocol.Envelope) {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	if n := len(q.items); n > 0 && q.items[n-1].Type == env.Type {
+		q.items[n-1] = env
+	} else {
+		if n >= maxControlQueueLen {
+			q.items = q.items[1:]
+		}
+		q.items = append(q.items, env)
+	}
+	q.mu.Unlock()
+
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (q *controlQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (q *controlQueue) pop(ctx context.Context) (protocol.Envelope, bool) {
+	for {
+		q.mu.Lock()
+		if len(q.items) > 0 {
+			env := q.items[0]
+			q.items = q.items[1:]
+			q.mu.Unlock()
+			return env, true
+		}
+		closed := q.closed
+		q.mu.Unlock()
+
+		if closed || ctx.Err() != nil {
+			return protocol.Envelope{}, false
+		}
+		select {
+		case <-ctx.Done():
+			return protocol.Envelope{}, false
+		case <-q.notify:
+		}
+	}
 }

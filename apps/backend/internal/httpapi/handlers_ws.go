@@ -33,7 +33,7 @@ func (w *wsEdgeSender) Send(env protocol.Envelope) error {
 }
 
 func (w *wsEdgeSender) Close() error {
-	return w.conn.Close(websocket.StatusNormalClosure, "replaced")
+	return w.conn.CloseNow()
 }
 
 // handleEdgeWS upgrades authenticated Pi Zero 2 W edge daemons to a bidirectional WSS control link.
@@ -81,7 +81,7 @@ func (s *Server) handleEdgeWS(w http.ResponseWriter, r *http.Request) {
 				err := conn.Ping(pctx)
 				cancel()
 				if err != nil {
-					_ = conn.Close(websocket.StatusGoingAway, "ping timeout")
+					_ = conn.CloseNow()
 					return
 				}
 			}
@@ -100,7 +100,7 @@ func (s *Server) handleEdgeWS(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		_ = s.deps.Store.TouchCameraLastSeen(r.Context(), cam.ID, time.Now().UTC())
-		s.deps.Hub.HandleEdgeEnvelope(cam, env)
+		s.deps.Hub.HandleEdgeEnvelope(cam.ID, sessID, env)
 	}
 }
 
@@ -147,23 +147,30 @@ func (s *Server) handleBrowserWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// Send initial snapshot of all camera runtimes immediately on connect.
+	// Subscribe BEFORE sending initial camera_status snapshots so no live transitions are missed.
+	eventsCh, unsub := s.deps.Hub.SubscribeBrowser()
+	defer unsub()
+
 	if cams, err := s.deps.Store.ListCameras(readCtx); err == nil {
 		for _, c := range cams {
 			ev := protocol.BrowserEvent{
-				Type:      "camera_status",
+				Type:      protocol.BrowserEventCameraStatus,
 				CameraID:  c.ID,
 				Timestamp: time.Now().UTC(),
-				Payload:   s.deps.Hub.Runtime(c.ID),
+				Payload:   s.cameraRuntime(c.ID),
 			}
-			if b, err := json.Marshal(ev); err == nil {
-				_ = conn.Write(readCtx, websocket.MessageText, b)
+			b, err := json.Marshal(ev)
+			if err != nil {
+				continue
+			}
+			wctx, wCancel := context.WithTimeout(readCtx, 5*time.Second)
+			err = conn.Write(wctx, websocket.MessageText, b)
+			wCancel()
+			if err != nil {
+				return
 			}
 		}
 	}
-
-	eventsCh, unsub := s.deps.Hub.SubscribeBrowser()
-	defer unsub()
 
 	pingTicker := time.NewTicker(25 * time.Second)
 	defer pingTicker.Stop()

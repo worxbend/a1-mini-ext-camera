@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal } from "solid-js";
+import { createEffect, createMemo, createSignal, createStore, onSettled, reconcile } from "solid-js";
 import { For, Show } from "@solidjs/web";
 import { api } from "./lib/api";
 import { LoginView } from "./components/LoginView";
@@ -7,64 +7,78 @@ import { CameraSettingsDrawer } from "./components/CameraSettingsDrawer";
 import { AddCameraModal } from "./components/AddCameraModal";
 import { MediaGallery } from "./components/MediaGallery";
 import { AlertsView } from "./components/AlertsView";
-import type {
-  AuthUser,
-  BackendInfo,
-  BrowserEvent,
-  Camera,
-  CameraRuntime,
-  PiTelemetry,
-  PrinterState,
-} from "./types/protocol";
+import { ChangePasswordModal } from "./components/ChangePasswordModal";
+import type { AuthUser, BackendInfo, BrowserEvent, Camera } from "./types/protocol";
 
 type Tab = "live" | "gallery" | "alerts";
+type LiveViewMode = "single" | "grid";
 
 export function App() {
   const [info, setInfo] = createSignal<BackendInfo | null>(null);
   const [user, setUser] = createSignal<AuthUser | null>(null);
   const [authChecked, setAuthChecked] = createSignal(false);
   const [tab, setTab] = createSignal<Tab>("live");
+  const [viewMode, setViewMode] = createSignal<LiveViewMode>("single");
 
-  const [cameras, setCameras] = createSignal<Camera[]>([]);
+  const [camStore, setCamStore] = createStore<{ cameras: Camera[] }>({ cameras: [] });
   const [activeCamId, setActiveCamId] = createSignal<string>("");
+  const [mediaVersion, setMediaVersion] = createSignal(0);
+  const [alertVersion, setAlertVersion] = createSignal(0);
+
   const [showAddModal, setShowAddModal] = createSignal(false);
   const [showSettings, setShowSettings] = createSignal(false);
+  const [showPasswordModal, setShowPasswordModal] = createSignal(false);
+  const [showUserMenu, setShowUserMenu] = createSignal(false);
   const [toast, setToast] = createSignal<string | null>(null);
 
   let toastTimer: number | null = null;
   const pushToast = (msg: string) => {
     setToast(msg);
     if (toastTimer !== null) window.clearTimeout(toastTimer);
-    toastTimer = window.setTimeout(() => setToast(null), 4000);
+    toastTimer = window.setTimeout(() => {
+      toastTimer = null;
+      setToast(null);
+    }, 4000);
   };
 
-  // Bootstrap info + existing session cookie
-  createEffect(
-    () => true,
-    () => {
-      api.getInfo().then(setInfo).catch(() => {});
-      api
-        .getMe()
-        .then((res) => setUser(res.user))
-        .catch(() => setUser(null))
-        .finally(() => setAuthChecked(true));
-    },
-  );
+  // Bootstrap info + existing session cookie and clean up toast timer on unmount
+  onSettled(() => {
+    api.getInfo().then(setInfo).catch(() => {});
+    api
+      .getMe()
+      .then((res) => setUser(res.user))
+      .catch(() => setUser(null))
+      .finally(() => setAuthChecked(true));
+
+    return () => {
+      if (toastTimer !== null) {
+        window.clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+    };
+  });
+
+  const userId = createMemo(() => user()?.id ?? null);
 
   // Load cameras & maintain reconnecting /ws/v1/events once authenticated
   createEffect(
-    () => user()?.id ?? null,
+    () => userId(),
     (uid) => {
       if (!uid) {
-        setCameras([]);
+        setCamStore((s) => {
+          s.cameras = [];
+        });
         setActiveCamId("");
+        setViewMode("single");
         return;
       }
 
       api
         .listCameras()
         .then((res) => {
-          setCameras(res.cameras);
+          setCamStore((s) => {
+            reconcile(res.cameras, "id")(s.cameras);
+          });
           if (res.cameras.length > 0 && !activeCamId()) {
             setActiveCamId(res.cameras[0].id);
           }
@@ -75,6 +89,59 @@ export function App() {
       let ws: WebSocket | null = null;
       let retryTimer: number | null = null;
 
+      const handleEvent = (msg: BrowserEvent) => {
+        if (msg.type === "alert") {
+          setAlertVersion((n) => n + 1);
+          if (msg.payload?.message) {
+            pushToast(msg.payload.message);
+          }
+          return;
+        }
+
+        if (msg.type === "media_created" || msg.type === "media_deleted") {
+          setMediaVersion((n) => n + 1);
+          return;
+        }
+
+        if (!msg.camera_id) return;
+
+        if (msg.type === "camera_status" && msg.payload) {
+          const rt = msg.payload;
+          setCamStore((s) => {
+            const cam = s.cameras.find((c) => c.id === msg.camera_id);
+            if (!cam) return;
+            cam.runtime.online = rt.online;
+            cam.runtime.stream_status = rt.stream_status;
+            cam.runtime.stream_error = rt.stream_error;
+            cam.runtime.recording = rt.recording;
+            cam.runtime.viewer_count = rt.viewer_count;
+            cam.runtime.hello = rt.hello;
+            if (rt.telemetry !== undefined) cam.runtime.telemetry = rt.telemetry;
+            if (rt.printer !== undefined) cam.runtime.printer = rt.printer;
+            if (rt.active_timelapse !== undefined) cam.runtime.active_timelapse = rt.active_timelapse;
+            cam.runtime.updated_at = rt.updated_at;
+          });
+        } else if (msg.type === "telemetry" && msg.payload) {
+          const tel = msg.payload;
+          setCamStore((s) => {
+            const cam = s.cameras.find((c) => c.id === msg.camera_id);
+            if (cam) cam.runtime.telemetry = tel;
+          });
+        } else if (msg.type === "printer_state" && msg.payload) {
+          const pr = msg.payload;
+          setCamStore((s) => {
+            const cam = s.cameras.find((c) => c.id === msg.camera_id);
+            if (cam) cam.runtime.printer = pr;
+          });
+        } else if (msg.type === "timelapse_status" && msg.payload) {
+          const tl = msg.payload;
+          setCamStore((s) => {
+            const cam = s.cameras.find((c) => c.id === msg.camera_id);
+            if (cam) cam.runtime.active_timelapse = tl.active ? tl : null;
+          });
+        }
+      };
+
       const connectWS = () => {
         if (closed) return;
         const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -83,24 +150,7 @@ export function App() {
         ws.onmessage = (ev) => {
           try {
             const msg = JSON.parse(String(ev.data)) as BrowserEvent;
-            if (!msg.camera_id) return;
-
-            if (msg.type === "camera_status" && msg.payload) {
-              const rt = msg.payload as CameraRuntime;
-              setCameras((prev) => prev.map((c) => (c.id === msg.camera_id ? { ...c, runtime: rt } : c)));
-            } else if (msg.type === "telemetry" && msg.payload) {
-              const tel = msg.payload as PiTelemetry;
-              setCameras((prev) =>
-                prev.map((c) => (c.id === msg.camera_id ? { ...c, runtime: { ...c.runtime, telemetry: tel } } : c)),
-              );
-            } else if (msg.type === "printer_state" && msg.payload) {
-              const pr = msg.payload as PrinterState;
-              setCameras((prev) =>
-                prev.map((c) => (c.id === msg.camera_id ? { ...c, runtime: { ...c.runtime, printer: pr } } : c)),
-              );
-            } else if (msg.type === "alert" && msg.payload && typeof msg.payload === "object" && "message" in msg.payload) {
-              pushToast(String((msg.payload as { message: string }).message));
-            }
+            handleEvent(msg);
           } catch {
             // ignore malformed frames
           }
@@ -122,9 +172,24 @@ export function App() {
     },
   );
 
-  const activeCamera = createMemo(() => cameras().find((c) => c.id === activeCamId()) ?? cameras()[0] ?? null);
+  const activeCamera = createMemo(
+    () => camStore.cameras.find((c) => c.id === activeCamId()) ?? camStore.cameras[0] ?? null,
+  );
+  const effectiveViewMode = createMemo<LiveViewMode>(() =>
+    camStore.cameras.length > 1 ? viewMode() : "single",
+  );
+
+  const updateCameraInStore = (updated: Camera) => {
+    setCamStore((s) => {
+      const idx = s.cameras.findIndex((c) => c.id === updated.id);
+      if (idx >= 0) {
+        reconcile(updated)(s.cameras[idx]);
+      }
+    });
+  };
 
   const handleLogout = async () => {
+    setShowUserMenu(false);
     await api.logout().catch(() => {});
     setUser(null);
   };
@@ -133,14 +198,14 @@ export function App() {
     <Show
       when={authChecked()}
       fallback={
-        <div class="min-h-screen flex items-center justify-center bg-zinc-950 text-xs text-zinc-400">
+        <div class="flex min-h-screen items-center justify-center bg-zinc-950 text-xs text-zinc-400">
           Loading studio monitor...
         </div>
       }
     >
       <Show when={user()} fallback={<LoginView info={info()} onLoggedIn={(u) => setUser(u)} />}>
         {(u) => (
-          <div class="min-h-screen flex flex-col bg-zinc-950 text-zinc-100">
+          <div class="flex min-h-screen flex-col bg-zinc-950 text-zinc-100">
             <header class="border-b border-zinc-800/80 bg-zinc-900/70 backdrop-blur">
               <div class="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-5 py-3">
                 <div class="flex items-center gap-4">
@@ -165,17 +230,45 @@ export function App() {
                 </div>
 
                 <div class="flex items-center gap-2 text-xs">
-                  <Show when={cameras().length > 0}>
+                  <Show when={tab() === "live" && camStore.cameras.length > 1}>
+                    <div class="inline-flex overflow-hidden rounded-lg border border-zinc-700 bg-zinc-950">
+                      <button
+                        type="button"
+                        onClick={() => setViewMode("single")}
+                        class={`px-2.5 py-1.5 font-medium transition ${
+                          effectiveViewMode() === "single"
+                            ? "bg-zinc-800 text-zinc-100"
+                            : "text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        Single
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setViewMode("grid")}
+                        class={`px-2.5 py-1.5 font-medium transition ${
+                          effectiveViewMode() === "grid"
+                            ? "bg-zinc-800 text-zinc-100"
+                            : "text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        Grid ({camStore.cameras.length})
+                      </button>
+                    </div>
+                  </Show>
+
+                  <Show when={camStore.cameras.length > 0}>
                     <select
+                      aria-label="Active camera"
                       value={activeCamera()?.id ?? ""}
                       onChange={(e) => setActiveCamId(e.currentTarget.value)}
                       class="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200"
                     >
-                      <For each={cameras()}>
+                      <For each={camStore.cameras} keyed={(c) => c.id}>
                         {(cam) => (
-                          <option value={cam.id}>
-                            {cam.runtime.online ? "● " : "○ "}
-                            {cam.name}
+                          <option value={cam().id}>
+                            {cam().runtime.online ? "● " : "○ "}
+                            {cam().name}
                           </option>
                         )}
                       </For>
@@ -188,13 +281,44 @@ export function App() {
                   >
                     + Camera
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleLogout}
-                    class="rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-zinc-300 hover:bg-zinc-700"
-                  >
-                    {u().username} · Logout
-                  </button>
+
+                  <div class="relative">
+                    <button
+                      type="button"
+                      aria-haspopup="menu"
+                      aria-expanded={showUserMenu() ? "true" : "false"}
+                      onClick={() => setShowUserMenu((v) => !v)}
+                      class="rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-zinc-300 hover:bg-zinc-700"
+                    >
+                      {u().username} ▾
+                    </button>
+                    <Show when={showUserMenu()}>
+                      <div
+                        role="menu"
+                        class="absolute right-0 z-40 mt-1.5 w-44 overflow-hidden rounded-xl border border-zinc-700 bg-zinc-900 py-1 text-xs shadow-2xl"
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setShowUserMenu(false);
+                            setShowPasswordModal(true);
+                          }}
+                          class="block w-full px-3.5 py-2 text-left text-zinc-200 hover:bg-zinc-800"
+                        >
+                          Change Password
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => void handleLogout()}
+                          class="block w-full px-3.5 py-2 text-left text-rose-300 hover:bg-zinc-800"
+                        >
+                          Sign Out
+                        </button>
+                      </div>
+                    </Show>
+                  </div>
                 </div>
               </div>
             </header>
@@ -202,7 +326,7 @@ export function App() {
             <main class="mx-auto w-full max-w-7xl flex-1 px-5 py-6">
               <Show when={tab() === "live"}>
                 <Show
-                  when={activeCamera()}
+                  when={camStore.cameras.length > 0}
                   fallback={
                     <div class="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-12 text-center">
                       <p class="text-sm font-medium text-zinc-200">No cameras enrolled yet</p>
@@ -219,25 +343,55 @@ export function App() {
                     </div>
                   }
                 >
-                  {(cam) => (
-                    <VideoViewport
-                      camera={cam()}
-                      onCameraUpdated={(updated) =>
-                        setCameras((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
-                      }
-                      onOpenSettings={() => setShowSettings(true)}
-                      onToast={pushToast}
-                    />
-                  )}
+                  <Show
+                    when={effectiveViewMode() === "grid"}
+                    fallback={
+                      <Show when={activeCamera()}>
+                        {(cam) => (
+                          <VideoViewport
+                            camera={cam()}
+                            onCameraUpdated={updateCameraInStore}
+                            onOpenSettings={() => setShowSettings(true)}
+                            onToast={pushToast}
+                          />
+                        )}
+                      </Show>
+                    }
+                  >
+                    <div class="grid gap-4 lg:grid-cols-2" data-testid="camera-grid">
+                      <For each={camStore.cameras} keyed={(c) => c.id}>
+                        {(cam) => (
+                          <VideoViewport
+                            camera={cam()}
+                            compact
+                            onFocus={() => {
+                              setActiveCamId(cam().id);
+                              setViewMode("single");
+                            }}
+                            onCameraUpdated={updateCameraInStore}
+                            onOpenSettings={() => {
+                              setActiveCamId(cam().id);
+                              setShowSettings(true);
+                            }}
+                            onToast={pushToast}
+                          />
+                        )}
+                      </For>
+                    </div>
+                  </Show>
                 </Show>
               </Show>
 
               <Show when={tab() === "gallery"}>
-                <MediaGallery cameraId={activeCamera()?.id} onToast={pushToast} />
+                <MediaGallery
+                  cameraId={activeCamera()?.id}
+                  refreshSignal={mediaVersion()}
+                  onToast={pushToast}
+                />
               </Show>
 
               <Show when={tab() === "alerts"}>
-                <AlertsView onToast={pushToast} />
+                <AlertsView refreshSignal={alertVersion()} onToast={pushToast} />
               </Show>
             </main>
 
@@ -245,7 +399,9 @@ export function App() {
               <AddCameraModal
                 onClose={() => setShowAddModal(false)}
                 onCreated={(cam) => {
-                  setCameras((prev) => [...prev, cam]);
+                  setCamStore((s) => {
+                    s.cameras.push(cam);
+                  });
                   setActiveCamId(cam.id);
                 }}
               />
@@ -256,16 +412,23 @@ export function App() {
                 <CameraSettingsDrawer
                   camera={cam()}
                   onClose={() => setShowSettings(false)}
-                  onUpdated={(updated) =>
-                    setCameras((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
-                  }
+                  onUpdated={updateCameraInStore}
                   onDeleted={(id) => {
-                    setCameras((prev) => prev.filter((c) => c.id !== id));
+                    setCamStore((s) => {
+                      s.cameras = s.cameras.filter((c) => c.id !== id);
+                    });
                     setActiveCamId("");
                   }}
                   onToast={pushToast}
                 />
               )}
+            </Show>
+
+            <Show when={showPasswordModal()}>
+              <ChangePasswordModal
+                onClose={() => setShowPasswordModal(false)}
+                onToast={pushToast}
+              />
             </Show>
 
             <Show when={toast()}>

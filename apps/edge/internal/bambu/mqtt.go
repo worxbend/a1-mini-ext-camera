@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"sync"
@@ -20,6 +21,12 @@ import (
 	"github.com/worxbend/a1-mini-ext-camera/pkg/protocol"
 )
 
+const (
+	defaultSubscribeTimeout    = 5 * time.Second
+	defaultConnectPollInterval = 500 * time.Millisecond
+	defaultReconnectDelay      = 2 * time.Second
+)
+
 type reportEnvelope struct {
 	Print *protocol.PrinterDelta `json:"print"`
 }
@@ -27,24 +34,56 @@ type reportEnvelope struct {
 // Client is a strictly read-only Bambu Lab A1 mini LAN MQTT subscriber (port 8883 TLS).
 // It ONLY subscribes to device/<serial>/report and NEVER publishes control commands.
 type Client struct {
-	cfg     config.PrinterConfig
-	logger  *slog.Logger
-	onState func(protocol.PrinterState)
+	cfg       config.PrinterConfig
+	logger    *slog.Logger
+	onState   func(protocol.PrinterState)
+	serialErr error
 
-	mu          sync.Mutex
-	state       protocol.PrinterState
-	lastEmit    time.Time
-	lastGCode   string
-	lastLayer   int
+	newMQTTClient       func(*mqtt.ClientOptions) mqtt.Client
+	subscribeTimeout    time.Duration
+	connectPollInterval time.Duration
+	reconnectDelay      time.Duration
+
+	mu            sync.Mutex
+	state         protocol.PrinterState
+	lastEmit      time.Time
+	lastGCode     string
+	lastLayer     int
+	lastSubtask   string
+	lastConnected bool
 }
 
 // NewClient constructs a read-only Bambu Lab LAN MQTT subscriber.
 func NewClient(cfg config.PrinterConfig, logger *slog.Logger, onState func(protocol.PrinterState)) *Client {
-	return &Client{
-		cfg:     cfg,
-		logger:  logger,
-		onState: onState,
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	var serialErr error
+	if cfg.Enabled {
+		serialErr = config.ValidatePrinterSerial(cfg.Serial)
+		if serialErr != nil {
+			logger.Warn("invalid printer serial for Bambu LAN MQTT", "error", serialErr)
+		}
+	}
+	return &Client{
+		cfg:                 cfg,
+		logger:              logger,
+		onState:             onState,
+		serialErr:           serialErr,
+		newMQTTClient:       mqtt.NewClient,
+		subscribeTimeout:    defaultSubscribeTimeout,
+		connectPollInterval: defaultConnectPollInterval,
+		reconnectDelay:      defaultReconnectDelay,
+	}
+}
+
+// Topic validates the configured printer serial and returns the strictly read-only
+// Bambu LAN report topic (`device/<serial>/report`).
+func (c *Client) Topic() (string, error) {
+	if err := config.ValidatePrinterSerial(c.cfg.Serial); err != nil {
+		return "", fmt.Errorf("invalid printer serial: %w", err)
+	}
+	return fmt.Sprintf("device/%s/report", c.cfg.Serial), nil
 }
 
 // Run connects to the local A1 mini broker and streams merged printer state until ctx is cancelled.
@@ -52,11 +91,40 @@ func (c *Client) Run(ctx context.Context) {
 	if !c.cfg.Enabled {
 		return
 	}
+	if c.serialErr != nil {
+		c.logger.Error("refusing to start Bambu LAN MQTT with invalid printer serial", "error", c.serialErr)
+		return
+	}
+	topic, err := c.Topic()
+	if err != nil {
+		c.logger.Error("refusing to start Bambu LAN MQTT with invalid printer serial", "error", err)
+		return
+	}
 
-	topic := fmt.Sprintf("device/%s/report", c.cfg.Serial)
 	tlsCfg := buildTLSConfig(c.cfg.TLSSHA256)
 	if strings.TrimSpace(c.cfg.TLSSHA256) == "" {
 		c.logger.Warn("bambu LAN MQTT running without tls_sha256 cert pin (self-signed LAN TLS)", "host", c.cfg.Host)
+	}
+
+	subTimeout := c.subscribeTimeout
+	if subTimeout <= 0 {
+		subTimeout = defaultSubscribeTimeout
+	}
+	pollInterval := c.connectPollInterval
+	if pollInterval <= 0 {
+		pollInterval = defaultConnectPollInterval
+	}
+	reconnectDelay := c.reconnectDelay
+	if reconnectDelay <= 0 {
+		reconnectDelay = defaultReconnectDelay
+	}
+
+	reconnectCh := make(chan struct{}, 1)
+	triggerReconnect := func() {
+		select {
+		case reconnectCh <- struct{}{}:
+		default:
+		}
 	}
 
 	opts := mqtt.NewClientOptions().
@@ -75,39 +143,93 @@ func (c *Client) Run(ctx context.Context) {
 		tok := mc.Subscribe(topic, 0, func(_ mqtt.Client, msg mqtt.Message) {
 			c.HandleReportBytes(msg.Payload(), time.Now().UTC())
 		})
-		if tok.WaitTimeout(5*time.Second) && tok.Error() != nil {
-			c.logger.Warn("bambu MQTT subscribe failed", "topic", topic, "error", tok.Error())
+		if !tok.WaitTimeout(subTimeout) {
+			c.logger.Warn("bambu MQTT subscribe timed out; triggering reconnect", "topic", topic, "timeout", subTimeout.String())
+			triggerReconnect()
+			return
+		}
+		if err := tok.Error(); err != nil {
+			c.logger.Warn("bambu MQTT subscribe failed; triggering reconnect", "topic", topic, "error", err)
+			triggerReconnect()
 		}
 	}
 	opts.OnConnectionLost = func(_ mqtt.Client, err error) {
-		c.logger.Warn("bambu LAN MQTT connection lost", "error", err)
-		c.mu.Lock()
-		c.state.Connected = false
-		c.state.UpdatedAt = time.Now().UTC()
-		snap := c.state
-		c.mu.Unlock()
-		if c.onState != nil {
-			c.onState(snap)
-		}
+		c.handleConnectionLost(err, time.Now().UTC())
 	}
 
-	client := mqtt.NewClient(opts)
-	tok := client.Connect()
-	for !tok.WaitTimeout(500 * time.Millisecond) {
-		if ctx.Err() != nil {
+	factory := c.newMQTTClient
+	if factory == nil {
+		factory = mqtt.NewClient
+	}
+	client := factory(opts)
+
+	if !c.connectAndWait(ctx, client, pollInterval, "initial") {
+		return
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			client.Disconnect(250)
 			return
+		case <-reconnectCh:
+			if ctx.Err() != nil {
+				client.Disconnect(250)
+				return
+			}
+			client.Disconnect(250)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(reconnectDelay):
+			}
+			if !c.connectAndWait(ctx, client, pollInterval, "subscribe-retry") {
+				return
+			}
 		}
+	}
+}
+
+func (c *Client) connectAndWait(ctx context.Context, client mqtt.Client, pollInterval time.Duration, phase string) bool {
+	tok := client.Connect()
+	for !tok.WaitTimeout(pollInterval) {
+		if ctx.Err() != nil {
+			client.Disconnect(250)
+			return false
+		}
+	}
+	if ctx.Err() != nil {
+		client.Disconnect(250)
+		return false
 	}
 	if err := tok.Error(); err != nil {
-		c.logger.Warn("initial bambu MQTT connect returned error (auto-retry active)", "error", err)
+		c.logger.Warn("bambu MQTT connect returned error (auto-retry active)", "phase", phase, "error", err)
 	}
+	return true
+}
 
-	<-ctx.Done()
-	client.Disconnect(250)
+func (c *Client) handleConnectionLost(err error, now time.Time) {
+	c.logger.Warn("bambu LAN MQTT connection lost", "error", err)
+	c.mu.Lock()
+	c.state = protocol.PrinterState{
+		Connected: false,
+		UpdatedAt: now.UTC(),
+	}
+	c.lastEmit = time.Time{}
+	c.lastGCode = ""
+	c.lastLayer = 0
+	c.lastSubtask = ""
+	c.lastConnected = false
+	snap := c.state
+	c.mu.Unlock()
+	if c.onState != nil {
+		c.onState(snap)
+	}
 }
 
 // HandleReportBytes parses a Bambu report payload, merges partial deltas into cached state,
-// and emits throttled updates (1 Hz max, immediate on gcode_state or layer transitions).
+// and emits throttled updates (1 Hz max, immediate on Connected, gcode_state, subtask_name,
+// or layer transitions).
 func (c *Client) HandleReportBytes(payload []byte, now time.Time) bool {
 	var env reportEnvelope
 	if err := json.Unmarshal(payload, &env); err != nil || env.Print == nil {
@@ -115,14 +237,21 @@ func (c *Client) HandleReportBytes(payload []byte, now time.Time) bool {
 	}
 
 	c.mu.Lock()
+	prevConnected := c.state.Connected
 	c.state.ApplyDelta(*env.Print, now)
-	important := c.state.GCodeState != c.lastGCode || c.state.LayerNum != c.lastLayer
-	shouldEmit := important || now.Sub(c.lastEmit) >= time.Second
+	reconnected := (!prevConnected && c.state.Connected) || (!c.lastConnected && c.state.Connected)
+	important := reconnected ||
+		c.state.GCodeState != c.lastGCode ||
+		c.state.LayerNum != c.lastLayer ||
+		c.state.SubtaskName != c.lastSubtask
+	shouldEmit := important || c.lastEmit.IsZero() || now.Sub(c.lastEmit) >= time.Second
 	var snap protocol.PrinterState
 	if shouldEmit {
 		c.lastEmit = now
 		c.lastGCode = c.state.GCodeState
 		c.lastLayer = c.state.LayerNum
+		c.lastSubtask = c.state.SubtaskName
+		c.lastConnected = c.state.Connected
 		snap = c.state
 	}
 	c.mu.Unlock()

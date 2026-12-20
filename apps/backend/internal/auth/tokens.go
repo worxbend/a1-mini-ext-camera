@@ -111,16 +111,34 @@ func (m *TokenManager) ConsumeUploadToken(token string) (ScopedToken, bool) {
 	return st, true
 }
 
+// RevokeCamera invalidates all active publish, playback, and upload tokens for cameraID.
+func (m *TokenManager) RevokeCamera(cameraID string) {
+	if cameraID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, v := range m.tokens {
+		if v.CameraID == cameraID {
+			delete(m.tokens, k)
+		}
+	}
+}
+
 // ValidateMediaMTX checks a MediaMTX authHTTPAddress webhook request.
 func (m *TokenManager) ValidateMediaMTX(req protocol.MediaMTXAuthRequest) bool {
 	// Internal backend access to MediaMTX Control API (:9997) and internal RTSP (:8554).
-	if m.internalMTXToken != "" && (req.Action == "api" || (req.Action == "read" && req.Protocol == "rtsp")) {
+	if m.internalMTXToken != "" && (req.Action == "api" || (req.Action == "read" && req.Protocol == "rtsp" && req.Path != "")) {
 		if req.User == "internal" && subtle.ConstantTimeCompare([]byte(req.Password), []byte(m.internalMTXToken)) == 1 {
 			return true
 		}
 		if req.Token != "" && subtle.ConstantTimeCompare([]byte(req.Token), []byte(m.internalMTXToken)) == 1 {
 			return true
 		}
+	}
+
+	if req.Path == "" {
+		return false
 	}
 
 	candidate := extractCandidateToken(req)
@@ -135,15 +153,15 @@ func (m *TokenManager) ValidateMediaMTX(req protocol.MediaMTXAuthRequest) bool {
 		return false
 	}
 
-	if st.StreamPath != req.Path {
+	if st.StreamPath == "" || st.StreamPath != req.Path {
 		return false
 	}
 
 	switch req.Action {
 	case "publish":
-		return st.Action == "publish"
-	case "read", "playback":
-		return st.Action == "read"
+		return st.Action == "publish" && req.Protocol == "srt" && req.User == "edge"
+	case "read":
+		return st.Action == "read" && (req.Protocol == "webrtc" || req.Protocol == "hls")
 	default:
 		return false
 	}

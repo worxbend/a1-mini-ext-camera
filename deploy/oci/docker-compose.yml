@@ -4,19 +4,23 @@ services:
       context: ../..
       dockerfile: deploy/oci/Dockerfile.web
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "80:80"
       - "443:443"
       - "443:443/udp"
     environment:
-      A1CAM_DOMAIN: ${A1CAM_DOMAIN}
+      A1CAM_DOMAIN: "${A1CAM_DOMAIN:?A1CAM_DOMAIN must be set}"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:
-      - backend
-      - mediamtx
+      backend:
+        condition: service_healthy
+      mediamtx:
+        condition: service_started
     networks:
       - internal
 
@@ -25,26 +29,34 @@ services:
       context: ../..
       dockerfile: deploy/oci/Dockerfile.backend
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       A1CAM_HTTP_ADDR: ":8080"
       A1CAM_DATA_DIR: "/data/db"
       A1CAM_STAGING_DIR: "/data/staging"
+      A1CAM_MEDIA_DIR: "${A1CAM_MEDIA_DIR:-/data/media}"
       A1CAM_STORAGE_DRIVER: "${A1CAM_STORAGE_DRIVER:-oci}"
       A1CAM_STORAGE_QUOTA_GB: "${A1CAM_STORAGE_QUOTA_GB:-18}"
       A1CAM_OCI_AUTH_MODE: "${A1CAM_OCI_AUTH_MODE:-instance_principal}"
-      A1CAM_OCI_NAMESPACE: "${A1CAM_OCI_NAMESPACE}"
-      A1CAM_OCI_BUCKET: "${A1CAM_OCI_BUCKET}"
-      A1CAM_OCI_REGION: "${A1CAM_OCI_REGION}"
+      A1CAM_OCI_NAMESPACE: "${A1CAM_OCI_NAMESPACE:-}"
+      A1CAM_OCI_BUCKET: "${A1CAM_OCI_BUCKET:-}"
+      A1CAM_OCI_REGION: "${A1CAM_OCI_REGION:-}"
       A1CAM_OCI_KEY_PREFIX: "${A1CAM_OCI_KEY_PREFIX:-}"
+      A1CAM_OCI_CONFIG_PATH: "${A1CAM_OCI_CONFIG_PATH:-}"
+      A1CAM_OCI_PROFILE: "${A1CAM_OCI_PROFILE:-DEFAULT}"
       A1CAM_ADMIN_USER: "${A1CAM_ADMIN_USER:-admin}"
       A1CAM_ADMIN_PASSWORD: "${A1CAM_ADMIN_PASSWORD:-}"
-      A1CAM_SRT_PASSPHRASE: "${A1CAM_SRT_PASSPHRASE}"
-      A1CAM_SRT_PUBLIC_ADDR: "${A1CAM_DOMAIN}:8890"
+      A1CAM_SRT_PASSPHRASE: "${A1CAM_SRT_PASSPHRASE:?A1CAM_SRT_PASSPHRASE must be set (10-79 chars)}"
+      A1CAM_SRT_PUBLIC_ADDR: "${A1CAM_SRT_PUBLIC_ADDR:-${A1CAM_DOMAIN:?A1CAM_DOMAIN must be set}:8890}"
       A1CAM_BACKUP_ENABLED: "${A1CAM_BACKUP_ENABLED:-true}"
+      A1CAM_BACKUP_KEEP_DAYS: "${A1CAM_BACKUP_KEEP_DAYS:-14}"
       A1CAM_IDLE_GRACE_SEC: "${A1CAM_IDLE_GRACE_SEC:-60}"
+      A1CAM_OFFLINE_GRACE_SEC: "${A1CAM_OFFLINE_GRACE_SEC:-60}"
+      A1CAM_TRUSTED_PROXIES: "${A1CAM_TRUSTED_PROXIES:-}"
       A1CAM_MEDIAMTX_RTSP_URL: "rtsp://mediamtx:8554"
       A1CAM_MEDIAMTX_API_URL: "http://mediamtx:9997"
-      A1CAM_PUBLIC_URL: "https://${A1CAM_DOMAIN}"
+      A1CAM_PUBLIC_URL: "${A1CAM_PUBLIC_URL:-https://${A1CAM_DOMAIN:?A1CAM_DOMAIN must be set}}"
       A1CAM_LOG_LEVEL: "${A1CAM_LOG_LEVEL:-info}"
     volumes:
       - a1cam_data:/data/db
@@ -59,14 +71,18 @@ services:
 
   mediamtx:
     image: bluenviron/mediamtx:1.22.1
+    user: "10001:10001"
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "8189:8189/udp"
       - "8189:8189/tcp"
       - "8890:8890/udp"
     environment:
-      MTX_WEBRTCADDITIONALHOSTS: "${A1CAM_DOMAIN}"
-      MTX_PATHDEFAULTS_SRTPUBLISHPASSPHRASE: "${A1CAM_SRT_PASSPHRASE}"
+      MTX_WEBRTCADDITIONALHOSTS: "${A1CAM_DOMAIN:?A1CAM_DOMAIN must be set}"
+      MTX_PATHDEFAULTS_SRTPUBLISHPASSPHRASE: "${A1CAM_SRT_PASSPHRASE:?A1CAM_SRT_PASSPHRASE must be set (10-79 chars)}"
+      MTX_LOGLEVEL: "${MTX_LOGLEVEL:-info}"
     volumes:
       - ./mediamtx.yml:/mediamtx.yml:ro
       - a1cam_staging:/data/staging

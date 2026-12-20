@@ -24,25 +24,52 @@ func (s *Store) CountUsers(ctx context.Context) (int, error) {
 	return n, err
 }
 
-// EnsureBootstrapUser creates the initial owner account if no users exist yet.
+// EnsureBootstrapUser atomically creates the initial owner account if no users exist yet.
 func (s *Store) EnsureBootstrapUser(ctx context.Context, username, passwordHash string) (bool, error) {
-	n, err := s.CountUsers(ctx)
+	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("begin bootstrap user tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var n int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&n); err != nil {
+		return false, fmt.Errorf("count users: %w", err)
 	}
 	if n > 0 {
 		return false, nil
 	}
+
 	id := uuid.NewString()
 	now := formatTime(time.Now())
-	_, err = s.writer.ExecContext(ctx,
+	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO users(id, username, password_hash, created_at) VALUES(?, ?, ?, ?)`,
 		id, username, passwordHash, now,
-	)
-	if err != nil {
+	); err != nil {
 		return false, fmt.Errorf("insert bootstrap user: %w", err)
 	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit bootstrap user: %w", err)
+	}
 	return true, nil
+}
+
+// GetUserByID fetches a user by ID.
+func (s *Store) GetUserByID(ctx context.Context, id string) (User, error) {
+	var u User
+	var created string
+	err := s.reader.QueryRowContext(ctx,
+		`SELECT id, username, password_hash, created_at FROM users WHERE id = ?`,
+		id,
+	).Scan(&u.ID, &u.Username, &u.PasswordHash, &created)
+	if errors.Is(err, sql.ErrNoRows) {
+		return User{}, ErrNotFound
+	}
+	if err != nil {
+		return User{}, err
+	}
+	u.CreatedAt = parseTime(created)
+	return u, nil
 }
 
 // GetUserByUsername fetches a user by username.
@@ -61,6 +88,41 @@ func (s *Store) GetUserByUsername(ctx context.Context, username string) (User, e
 	}
 	u.CreatedAt = parseTime(created)
 	return u, nil
+}
+
+// UpdateUserPassword atomically updates a user's password hash and revokes all other sessions for that user.
+func (s *Store) UpdateUserPassword(ctx context.Context, userID, newPasswordHash, keepSessionHash string) error {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin update password tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = ? WHERE id = ?`, newPasswordHash, userID)
+	if err != nil {
+		return fmt.Errorf("update user password: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+
+	if keepSessionHash == "" {
+		_, err = tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, userID)
+	} else {
+		_, err = tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ? AND token_hash != ?`, userID, keepSessionHash)
+	}
+	if err != nil {
+		return fmt.Errorf("revoke sessions on password update: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit password update: %w", err)
+	}
+	return nil
 }
 
 // CreateSession stores a hashed browser session token.
@@ -99,6 +161,16 @@ func (s *Store) GetSessionUser(ctx context.Context, tokenHash string) (User, err
 // DeleteSession revokes a single browser session.
 func (s *Store) DeleteSession(ctx context.Context, tokenHash string) error {
 	_, err := s.writer.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = ?`, tokenHash)
+	return err
+}
+
+// DeleteUserSessions revokes all sessions for userID, optionally retaining exceptTokenHash.
+func (s *Store) DeleteUserSessions(ctx context.Context, userID, exceptTokenHash string) error {
+	if exceptTokenHash == "" {
+		_, err := s.writer.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, userID)
+		return err
+	}
+	_, err := s.writer.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ? AND token_hash != ?`, userID, exceptTokenHash)
 	return err
 }
 

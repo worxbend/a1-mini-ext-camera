@@ -1,13 +1,18 @@
 import type {
   AlertChannel,
+  AlertChannelKind,
   AlertEvent,
+  AlertRule,
+  AlertRuleKey,
   AuthUser,
   BackendInfo,
   Camera,
   CameraControls,
   MediaItem,
+  MediaListResponse,
   StreamMode,
   TimelapseConfig,
+  TimelapseStatus,
   WatchResponse,
 } from "../types/protocol";
 
@@ -60,6 +65,11 @@ export const api = {
       body: JSON.stringify({ username, password }),
     }),
   logout: () => request<void>("/api/v1/auth/logout", { method: "POST" }),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    request<{ status: string }>("/api/v1/auth/password", {
+      method: "POST",
+      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    }),
 
   listCameras: () => request<{ cameras: Camera[] }>("/api/v1/cameras"),
   createCamera: (name: string, slug: string) =>
@@ -109,13 +119,33 @@ export const api = {
       { method: "POST" },
     ),
 
+  startTimelapse: (
+    id: string,
+    payload?: {
+      title?: string;
+      trigger_mode?: TimelapseConfig["trigger_mode"];
+      interval_sec?: number;
+      output_fps?: number;
+    },
+  ) =>
+    request<{ timelapse: TimelapseStatus }>(`/api/v1/cameras/${encodeURIComponent(id)}/timelapse/start`, {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  stopTimelapse: (id: string, payload?: { discard?: boolean }) =>
+    request<{ status: string; item?: MediaItem }>(`/api/v1/cameras/${encodeURIComponent(id)}/timelapse/stop`, {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    }),
+
   listMedia: (params?: { camera_id?: string; kind?: string; pinned?: boolean }) => {
     const q = new URLSearchParams();
     if (params?.camera_id) q.set("camera_id", params.camera_id);
     if (params?.kind) q.set("kind", params.kind);
     if (params?.pinned) q.set("pinned", "true");
     const suffix = q.toString() ? `?${q.toString()}` : "";
-    return request<{ items: MediaItem[]; used_bytes: number; quota_bytes: number }>(`/api/v1/media${suffix}`);
+    return request<MediaListResponse>(`/api/v1/media${suffix}`);
   },
   patchMedia: (id: string, payload: { title?: string; pinned?: boolean }) =>
     request<{ item: MediaItem }>(`/api/v1/media/${encodeURIComponent(id)}`, {
@@ -124,13 +154,23 @@ export const api = {
     }),
   deleteMedia: (id: string) => request<void>(`/api/v1/media/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
+  triggerBackup: () => request<{ status: string }>("/api/v1/admin/backup", { method: "POST" }),
+
   listAlertChannels: () => request<{ channels: AlertChannel[] }>("/api/v1/alerts/channels"),
-  createAlertChannel: (payload: { kind: string; name: string; config: Record<string, unknown>; enabled: boolean }) =>
+  createAlertChannel: (payload: {
+    kind: AlertChannelKind;
+    name: string;
+    config: Record<string, unknown>;
+    enabled: boolean;
+  }) =>
     request<{ channel: AlertChannel }>("/api/v1/alerts/channels", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  updateAlertChannel: (id: string, payload: { name?: string; enabled?: boolean }) =>
+  updateAlertChannel: (
+    id: string,
+    payload: { name?: string; config?: Record<string, unknown>; enabled?: boolean },
+  ) =>
     request<{ channel: AlertChannel }>(`/api/v1/alerts/channels/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify(payload),
@@ -139,5 +179,16 @@ export const api = {
     request<void>(`/api/v1/alerts/channels/${encodeURIComponent(id)}`, { method: "DELETE" }),
   testAlertChannel: (id: string) =>
     request<{ status: string }>(`/api/v1/alerts/channels/${encodeURIComponent(id)}/test`, { method: "POST" }),
+
+  listAlertRules: () => request<{ rules: AlertRule[] }>("/api/v1/alerts/rules"),
+  updateAlertRule: (
+    ruleKey: AlertRuleKey,
+    payload: { enabled?: boolean; threshold_value?: number; cooldown_sec?: number },
+  ) =>
+    request<{ rule: AlertRule }>(`/api/v1/alerts/rules/${encodeURIComponent(ruleKey)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
   listAlertEvents: () => request<{ events: AlertEvent[] }>("/api/v1/alerts/events"),
 };

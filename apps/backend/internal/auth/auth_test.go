@@ -1,17 +1,26 @@
 package auth
 
 import (
+	"encoding/base64"
+	"fmt"
+	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/config"
 	"github.com/worxbend/a1-mini-ext-camera/pkg/protocol"
 )
 
-func TestPasswordHashAndVerify(t *testing.T) {
+func TestPasswordHashAndVerifyBounds(t *testing.T) {
 	t.Parallel()
 
 	if _, err := HashPassword("short"); err == nil {
 		t.Fatal("expected short password error")
+	}
+	oversized := strings.Repeat("a", maxPasswordBytes+1)
+	if _, err := HashPassword(oversized); err == nil {
+		t.Fatal("expected oversized password error")
 	}
 
 	hash, err := HashPassword("correct-horse-battery-staple")
@@ -24,30 +33,88 @@ func TestPasswordHashAndVerify(t *testing.T) {
 	if VerifyPassword("wrong-password", hash) {
 		t.Fatal("expected wrong password to fail verification")
 	}
+	if VerifyPassword(oversized, hash) {
+		t.Fatal("expected oversized password to be rejected by VerifyPassword")
+	}
+	if VerifyPassword("", hash) {
+		t.Fatal("expected empty password to be rejected by VerifyPassword")
+	}
+
+	validSalt := base64.RawStdEncoding.EncodeToString(make([]byte, 16))
+	validKey := base64.RawStdEncoding.EncodeToString(make([]byte, 32))
+	shortSalt := base64.RawStdEncoding.EncodeToString(make([]byte, 4))
+	longSalt := base64.RawStdEncoding.EncodeToString(make([]byte, 100))
+	shortKey := base64.RawStdEncoding.EncodeToString(make([]byte, 8))
+	longKey := base64.RawStdEncoding.EncodeToString(make([]byte, 200))
+
+	malformed := []string{
+		"prefix$argon2id$v=19$m=65536,t=3,p=2$" + validSalt + "$" + validKey,           // non-empty parts[0]
+		"$argon2id$v=18$m=65536,t=3,p=2$" + validSalt + "$" + validKey,                 // wrong version
+		"$argon2id$v=19$m=65536,t=3,p=2,x=1$" + validSalt + "$" + validKey,             // unknown param key
+		"$argon2id$v=19$m=65536,m=65536,t=3,p=2$" + validSalt + "$" + validKey,         // duplicate param key
+		"$argon2id$v=19$m=65536,t=3,p=256$" + validSalt + "$" + validKey,               // p overflows uint8
+		"$argon2id$v=19$m=65536,t=3,p=0$" + validSalt + "$" + validKey,                 // p == 0
+		"$argon2id$v=19$m=99999999,t=3,p=2$" + validSalt + "$" + validKey,              // m exceeds safe upper bound
+		"$argon2id$v=19$m=65536,t=999,p=2$" + validSalt + "$" + validKey,               // t exceeds safe upper bound
+		"$argon2id$v=19$m=65536,t=3,p=64$" + validSalt + "$" + validKey,                // p exceeds safe upper bound
+		"$argon2id$v=19$m=512,t=3,p=2$" + validSalt + "$" + validKey,                   // m below safe lower bound
+		"$argon2id$v=19$m=65536,t=3$" + validSalt + "$" + validKey,                     // missing p
+		"$argon2id$v=19$m=65536,t=3,p=2$" + shortSalt + "$" + validKey,                 // salt too short
+		"$argon2id$v=19$m=65536,t=3,p=2$" + longSalt + "$" + validKey,                  // salt too long
+		"$argon2id$v=19$m=65536,t=3,p=2$" + validSalt + "$" + shortKey,                 // key too short
+		"$argon2id$v=19$m=65536,t=3,p=2$" + validSalt + "$" + longKey,                  // key too long
+	}
+	for _, enc := range malformed {
+		if VerifyPassword("correct-horse-battery-staple", enc) {
+			t.Fatalf("expected malformed/oversized PHC hash %q to be rejected", enc)
+		}
+	}
 }
 
-func TestRateLimiter(t *testing.T) {
+func TestRateLimiterBoundedEvictionAndRetryAfter(t *testing.T) {
 	t.Parallel()
 
-	rl := NewRateLimiter(2, 60)
+	rl := NewRateLimiter(2, 60) // 1 token per second
 	base := time.Now()
 	if !rl.allowAt("1.2.3.4", base) || !rl.allowAt("1.2.3.4", base) {
 		t.Fatal("expected first two burst requests allowed")
 	}
-	if rl.allowAt("1.2.3.4", base) {
-		t.Fatal("expected third immediate request to be rate-limited")
+	ok, retryAfter := rl.allowWithRetryAt("1.2.3.4", base)
+	if ok || retryAfter <= 0 || retryAfter > 2*time.Second {
+		t.Fatalf("expected denied with ~1s retry-after, got ok=%v retry=%v", ok, retryAfter)
 	}
-	if !rl.allowAt("1.2.3.4", base.Add(2*time.Second)) {
-		t.Fatal("expected refill after 2s")
+	// Waiting exactly retryAfter must allow the next request.
+	if ok, _ := rl.allowWithRetryAt("1.2.3.4", base.Add(retryAfter)); !ok {
+		t.Fatalf("expected allowed after waiting retryAfter=%v", retryAfter)
+	}
+
+	// Hard cap 4096 with bounded LRU eviction.
+	rlCap := NewRateLimiter(1, 60)
+	for i := range maxRateLimiterBuckets + 500 {
+		rlCap.allowAt(fmt.Sprintf("ip-%d", i), base.Add(time.Duration(i)*time.Millisecond))
+	}
+	if len(rlCap.buckets) != maxRateLimiterBuckets {
+		t.Fatalf("bucket count = %d, want hard cap %d", len(rlCap.buckets), maxRateLimiterBuckets)
+	}
+	if rlCap.lru.Len() != maxRateLimiterBuckets {
+		t.Fatalf("lru len = %d, want %d", rlCap.lru.Len(), maxRateLimiterBuckets)
+	}
+	if _, exists := rlCap.buckets["ip-0"]; exists {
+		t.Fatal("expected oldest key ip-0 to be evicted")
+	}
+	if _, exists := rlCap.buckets[fmt.Sprintf("ip-%d", maxRateLimiterBuckets+499)]; !exists {
+		t.Fatal("expected newest key to remain in limiter")
 	}
 }
 
-func TestTokenManagerMediaMTXMatrix(t *testing.T) {
+func TestTokenManagerMediaMTXMatrixAndRevokeCamera(t *testing.T) {
 	t.Parallel()
 
 	tm := NewTokenManager("internal-secret-xyz")
 	pub := tm.MintPublishToken("cam-1", "cam_a1mini", time.Minute)
 	play := tm.MintPlaybackToken("cam-1", "cam_a1mini", time.Minute)
+	pubCam2 := tm.MintPublishToken("cam-2", "cam_other", time.Minute)
+	emptyPathTok := tm.MintPublishToken("cam-empty", "", time.Minute)
 
 	// Valid SRT publish
 	if !tm.ValidateMediaMTX(protocol.MediaMTXAuthRequest{
@@ -56,7 +123,24 @@ func TestTokenManagerMediaMTXMatrix(t *testing.T) {
 		t.Fatal("expected valid SRT publish token allowed")
 	}
 
-	// Publish token must NOT work on another path or for reading
+	// Strict publish binding: non-SRT protocol, wrong user, empty path, or empty StreamPath rejected.
+	if tm.ValidateMediaMTX(protocol.MediaMTXAuthRequest{
+		Action: "publish", Path: "cam_a1mini", Protocol: "rtsp", User: "edge", Password: pub,
+	}) {
+		t.Fatal("expected publish token denied for non-srt protocol")
+	}
+	if tm.ValidateMediaMTX(protocol.MediaMTXAuthRequest{
+		Action: "publish", Path: "cam_a1mini", Protocol: "srt", User: "notedge", Password: pub,
+	}) {
+		t.Fatal("expected publish token denied for non-edge user")
+	}
+	if tm.ValidateMediaMTX(protocol.MediaMTXAuthRequest{
+		Action: "publish", Path: "", Protocol: "srt", User: "edge", Password: emptyPathTok,
+	}) {
+		t.Fatal("expected empty path denied even if token had empty StreamPath")
+	}
+
+	// Publish token must NOT work on another path or for reading.
 	if tm.ValidateMediaMTX(protocol.MediaMTXAuthRequest{
 		Action: "publish", Path: "cam_other", Protocol: "srt", User: "edge", Password: pub,
 	}) {
@@ -68,21 +152,36 @@ func TestTokenManagerMediaMTXMatrix(t *testing.T) {
 		t.Fatal("expected publish token denied for read")
 	}
 
-	// Valid WHEP Bearer token
+	// Valid WHEP Bearer token and iOS Safari LL-HLS query token.
 	if !tm.ValidateMediaMTX(protocol.MediaMTXAuthRequest{
 		Action: "read", Path: "cam_a1mini", Protocol: "webrtc", Token: play,
 	}) {
 		t.Fatal("expected valid WHEP read token allowed")
 	}
-
-	// Valid iOS Safari LL-HLS query token
 	if !tm.ValidateMediaMTX(protocol.MediaMTXAuthRequest{
 		Action: "read", Path: "cam_a1mini", Protocol: "hls", Query: "token=" + play,
 	}) {
 		t.Fatal("expected valid HLS query token allowed")
 	}
 
-	// Valid internal API + internal RTSP
+	// Browser read token must NOT work for "playback" action or non-internal "rtsp" / "srt" read.
+	if tm.ValidateMediaMTX(protocol.MediaMTXAuthRequest{
+		Action: "playback", Path: "cam_a1mini", Protocol: "webrtc", Token: play,
+	}) {
+		t.Fatal("expected playback action denied for read token")
+	}
+	if tm.ValidateMediaMTX(protocol.MediaMTXAuthRequest{
+		Action: "read", Path: "cam_a1mini", Protocol: "rtsp", Token: play,
+	}) {
+		t.Fatal("expected non-internal rtsp read denied for browser playback token")
+	}
+	if tm.ValidateMediaMTX(protocol.MediaMTXAuthRequest{
+		Action: "read", Path: "cam_a1mini", Protocol: "srt", Token: play,
+	}) {
+		t.Fatal("expected srt read denied for browser playback token")
+	}
+
+	// Valid internal API + internal RTSP (with non-empty path).
 	if !tm.ValidateMediaMTX(protocol.MediaMTXAuthRequest{
 		Action: "api", User: "internal", Password: "internal-secret-xyz",
 	}) {
@@ -102,5 +201,75 @@ func TestTokenManagerMediaMTXMatrix(t *testing.T) {
 	}
 	if _, ok := tm.ConsumeUploadToken(up); ok {
 		t.Fatal("expected one-time upload token to be rejected on second use")
+	}
+
+	// RevokeCamera removes all publish, playback, and upload tokens for cam-1 without touching cam-2.
+	upRevoke := tm.MintUploadToken("cam-1", "snapshot", "", 0, time.Minute)
+	tm.RevokeCamera("cam-1")
+
+	if tm.ValidateMediaMTX(protocol.MediaMTXAuthRequest{
+		Action: "publish", Path: "cam_a1mini", Protocol: "srt", User: "edge", Password: pub,
+	}) {
+		t.Fatal("expected revoked cam-1 publish token denied")
+	}
+	if tm.ValidateMediaMTX(protocol.MediaMTXAuthRequest{
+		Action: "read", Path: "cam_a1mini", Protocol: "webrtc", Token: play,
+	}) {
+		t.Fatal("expected revoked cam-1 playback token denied")
+	}
+	if _, ok := tm.ConsumeUploadToken(upRevoke); ok {
+		t.Fatal("expected revoked cam-1 upload token denied")
+	}
+	if !tm.ValidateMediaMTX(protocol.MediaMTXAuthRequest{
+		Action: "publish", Path: "cam_other", Protocol: "srt", User: "edge", Password: pubCam2,
+	}) {
+		t.Fatal("expected cam-2 publish token to remain valid after revoking cam-1")
+	}
+}
+
+func TestConfigTrustedProxies(t *testing.T) {
+	t.Parallel()
+
+	defaults, err := config.ParseTrustedProxies("")
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies default failed: %v", err)
+	}
+	cfg := config.Config{TrustedProxies: defaults}
+	for _, trusted := range []string{"127.0.0.1", "::1", "::ffff:127.0.0.1", "10.0.0.5", "172.18.0.2", "192.168.1.10", "fd00::1"} {
+		if !cfg.IsTrustedProxy(netip.MustParseAddr(trusted)) {
+			t.Fatalf("expected %s to be trusted by default", trusted)
+		}
+	}
+	for _, untrusted := range []string{"1.1.1.1", "8.8.8.8", "2001:4860:4860::8888"} {
+		if cfg.IsTrustedProxy(netip.MustParseAddr(untrusted)) {
+			t.Fatalf("expected %s to NOT be trusted by default", untrusted)
+		}
+	}
+	if cfg.IsTrustedProxy(netip.Addr{}) {
+		t.Fatal("expected invalid Addr to NOT be trusted")
+	}
+
+	none, err := config.ParseTrustedProxies("none")
+	if err != nil || len(none) != 0 {
+		t.Fatalf("ParseTrustedProxies(none) = %v err=%v", none, err)
+	}
+	if (config.Config{TrustedProxies: none}).IsTrustedProxy(netip.MustParseAddr("127.0.0.1")) {
+		t.Fatal("expected none to disable all trusted proxies")
+	}
+
+	custom, err := config.ParseTrustedProxies("203.0.113.10, 10.20.0.0/16")
+	if err != nil || len(custom) != 2 {
+		t.Fatalf("ParseTrustedProxies custom = %v err=%v", custom, err)
+	}
+	customCfg := config.Config{TrustedProxies: custom}
+	if !customCfg.IsTrustedProxy(netip.MustParseAddr("203.0.113.10")) || !customCfg.IsTrustedProxy(netip.MustParseAddr("10.20.30.40")) {
+		t.Fatal("expected custom trusted proxies to match")
+	}
+	if customCfg.IsTrustedProxy(netip.MustParseAddr("203.0.113.11")) {
+		t.Fatal("expected non-matching IP to be untrusted")
+	}
+
+	if _, err := config.ParseTrustedProxies("not-an-ip"); err == nil {
+		t.Fatal("expected invalid trusted proxy entry to return error")
 	}
 }

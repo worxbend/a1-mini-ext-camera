@@ -26,6 +26,18 @@ type MediaItem struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+// MediaObjectKeys holds durable object keys associated with a media item.
+type MediaObjectKeys struct {
+	ObjectKey string
+	ThumbKey  string
+}
+
+// MediaKindStat summarizes item counts and byte totals for a single media kind.
+type MediaKindStat struct {
+	Count int64 `json:"count"`
+	Bytes int64 `json:"bytes"`
+}
+
 // MediaFilter narrows ListMediaItems queries.
 type MediaFilter struct {
 	CameraID   string
@@ -104,6 +116,30 @@ func (s *Store) ListMediaItems(ctx context.Context, f MediaFilter) ([]MediaItem,
 	return out, rows.Err()
 }
 
+// ListCameraMediaKeys returns every (object_key, thumb_key) pair for cameraID with no UI row limit.
+func (s *Store) ListCameraMediaKeys(ctx context.Context, cameraID string) ([]MediaObjectKeys, error) {
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT object_key, thumb_key
+		FROM media_items
+		WHERE camera_id = ?
+		ORDER BY created_at ASC
+	`, cameraID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]MediaObjectKeys, 0)
+	for rows.Next() {
+		var k MediaObjectKeys
+		if err := rows.Scan(&k.ObjectKey, &k.ThumbKey); err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
 // GetMediaItem fetches a single media item by ID.
 func (s *Store) GetMediaItem(ctx context.Context, id string) (MediaItem, error) {
 	row := s.reader.QueryRowContext(ctx, `
@@ -113,21 +149,42 @@ func (s *Store) GetMediaItem(ctx context.Context, id string) (MediaItem, error) 
 	return scanMediaItem(row)
 }
 
-// UpdateMediaItem updates title and/or pinned state.
+// UpdateMediaItem atomically updates title and/or pinned state on the writer connection.
 func (s *Store) UpdateMediaItem(ctx context.Context, id, title string, pinned bool) (MediaItem, error) {
 	pinnedInt := 0
 	if pinned {
 		pinnedInt = 1
 	}
-	res, err := s.writer.ExecContext(ctx, `UPDATE media_items SET title = ?, pinned = ? WHERE id = ?`, title, pinnedInt, id)
+
+	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return MediaItem{}, err
 	}
-	n, _ := res.RowsAffected()
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `UPDATE media_items SET title = ?, pinned = ? WHERE id = ?`, title, pinnedInt, id)
+	if err != nil {
+		return MediaItem{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return MediaItem{}, err
+	}
 	if n == 0 {
 		return MediaItem{}, ErrNotFound
 	}
-	return s.GetMediaItem(ctx, id)
+
+	item, err := scanMediaItem(tx.QueryRowContext(ctx, `
+		SELECT id, camera_id, kind, title, object_key, thumb_key, content_type, size_bytes, duration_sec, pinned, meta_json, created_at
+		FROM media_items WHERE id = ?
+	`, id))
+	if err != nil {
+		return MediaItem{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return MediaItem{}, err
+	}
+	return item, nil
 }
 
 // DeleteMediaItem deletes a media item row by ID.
@@ -151,6 +208,30 @@ func (s *Store) TotalMediaBytes(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	return total.Int64, nil
+}
+
+// MediaKindStats returns per-kind item counts and byte totals across all media items.
+func (s *Store) MediaKindStats(ctx context.Context) (map[string]MediaKindStat, error) {
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT kind, COUNT(*), COALESCE(SUM(size_bytes), 0)
+		FROM media_items
+		GROUP BY kind
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	stats := make(map[string]MediaKindStat)
+	for rows.Next() {
+		var kind string
+		var st MediaKindStat
+		if err := rows.Scan(&kind, &st.Count, &st.Bytes); err != nil {
+			return nil, err
+		}
+		stats[kind] = st
+	}
+	return stats, rows.Err()
 }
 
 // ListUnpinnedOldest returns oldest unpinned media items for FIFO quota pruning.

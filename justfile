@@ -7,10 +7,22 @@ default:
 
 # Run all verification gates across Go, WebUI, OCI Compose, and Pi scripts
 check: vet-go test-go build-arm64 check-web compose-check check-pi
+    @if command -v golangci-lint >/dev/null 2>&1; then \
+        just lint-go; \
+    else \
+        echo "note: golangci-lint not found; install v2 to run lint-go (https://golangci-lint.run/docs/welcome/install/local/)"; \
+    fi
 
 # Run Go vet across all workspace modules
 vet-go:
     go vet ./pkg/protocol/... ./apps/backend/... ./apps/edge/...
+
+# Run golangci-lint v2 across all workspace modules
+lint-go:
+    for mod in pkg/protocol apps/backend apps/edge; do \
+        echo "==> golangci-lint ${mod}"; \
+        (cd "${mod}" && golangci-lint run --config ../../.golangci.yml ./...); \
+    done
 
 # Run Go unit tests with race detector across all workspace modules
 test-go:
@@ -22,9 +34,9 @@ build-arm64:
     cd apps/backend && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version={{version}}" -o ../../dist/a1cam-backend-linux-arm64 ./cmd/a1cam-backend
     cd apps/edge && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version={{version}}" -o ../../dist/a1cam-edge-linux-arm64 ./cmd/a1cam-edge
 
-# Typecheck and production-build the SolidJS v2 WebUI
+# Typecheck, test, and production-build the SolidJS v2 WebUI
 check-web:
-    cd apps/web && pnpm typecheck && pnpm build
+    cd apps/web && pnpm typecheck && pnpm test && pnpm build
 
 # Validate OCI Docker Compose configuration using .env.example
 compose-check:
@@ -33,6 +45,7 @@ compose-check:
 # Syntax-check Pi provisioning scripts and validate sample edge config
 check-pi:
     bash -n deploy/pi/install.sh
+    @if command -v shellcheck >/dev/null 2>&1; then shellcheck deploy/pi/install.sh; fi
     go run ./apps/edge/cmd/a1cam-edge -config deploy/pi/edge.yaml.example -check-config
 
 # Run backend locally for development

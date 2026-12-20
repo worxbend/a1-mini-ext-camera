@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -33,8 +37,35 @@ jobs:
       - name: Validate sample Pi edge config
         run: go run ./apps/edge/cmd/a1cam-edge -config deploy/pi/edge.yaml.example -check-config
 
+  lint-go:
+    name: Go lint (golangci-lint v2)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache-dependency-path: |
+            pkg/protocol/go.mod
+            apps/backend/go.sum
+            apps/edge/go.sum
+      - name: Install golangci-lint v2
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2
+          install-mode: binary
+          only-new-issues: false
+          working-directory: pkg/protocol
+          args: --config ../../.golangci.yml
+      - name: Lint apps/backend and apps/edge
+        run: |
+          for mod in apps/backend apps/edge; do
+            echo "==> golangci-lint ${mod}"
+            (cd "${mod}" && golangci-lint run --config ../../.golangci.yml ./...)
+          done
+
   web:
-    name: WebUI (SolidJS v2 typecheck & build)
+    name: WebUI (SolidJS v2 typecheck, test & build)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -51,14 +82,23 @@ jobs:
           cache-dependency-path: apps/web/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
+      - run: pnpm test
       - run: pnpm build
 
   deploy-checks:
-    name: Deployment configs (OCI Compose & Pi script)
+    name: Deployment configs (OCI Compose, Caddyfile & Pi script)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Validate OCI Docker Compose
         run: docker compose -f deploy/oci/docker-compose.yml --env-file deploy/oci/.env.example config --quiet
-      - name: Validate Pi install script syntax
-        run: bash -n deploy/pi/install.sh
+      - name: Validate OCI Caddyfile
+        run: |
+          docker run --rm \
+            -e A1CAM_DOMAIN=cam.example.com \
+            -v "${PWD}/deploy/oci/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+      - name: Validate Pi install script syntax & shellcheck
+        run: |
+          bash -n deploy/pi/install.sh
+          shellcheck deploy/pi/install.sh

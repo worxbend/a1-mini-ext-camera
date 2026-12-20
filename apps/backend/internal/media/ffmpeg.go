@@ -3,11 +3,23 @@ package media
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
+	"strings"
+	"time"
 )
+
+const (
+	rtspRWTimeoutMicros    = "10000000" // 10 seconds
+	maxRTSPSnapshotTimeout = 15 * time.Second
+)
+
+var urlUserInfoPattern = regexp.MustCompile(`(?i)\b(rtsps?|https?)://[^\s@/]+@`)
 
 // Transcoder abstracts ffmpeg invocations so media workflows are cleanly unit-testable.
 type Transcoder interface {
@@ -19,21 +31,39 @@ type Transcoder interface {
 
 // FFmpeg implements Transcoder using the ffmpeg CLI binary.
 type FFmpeg struct {
-	Bin string
+	Bin          string
+	RedactTokens []string
 }
 
-// NewFFmpeg returns an FFmpeg transcoder using bin (defaults to "ffmpeg").
-func NewFFmpeg(bin string) *FFmpeg {
+// NewFFmpeg returns an FFmpeg transcoder using bin (defaults to "ffmpeg") and optional secrets to redact from errors.
+func NewFFmpeg(bin string, redactTokens ...string) *FFmpeg {
 	if bin == "" {
 		bin = "ffmpeg"
 	}
-	return &FFmpeg{Bin: bin}
+	tokens := make([]string, 0, len(redactTokens))
+	for _, t := range redactTokens {
+		if t != "" {
+			tokens = append(tokens, t)
+		}
+	}
+	return &FFmpeg{
+		Bin:          bin,
+		RedactTokens: tokens,
+	}
 }
 
 func (f *FFmpeg) ExtractRTSPFrame(ctx context.Context, rtspURL string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, f.Bin,
+	callCtx := ctx
+	var cancel context.CancelFunc
+	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > maxRTSPSnapshotTimeout {
+		callCtx, cancel = context.WithTimeout(ctx, maxRTSPSnapshotTimeout)
+		defer cancel()
+	}
+
+	cmd := exec.CommandContext(callCtx, f.Bin,
 		"-hide_banner", "-loglevel", "error",
 		"-rtsp_transport", "tcp",
+		"-rw_timeout", rtspRWTimeoutMicros,
 		"-i", rtspURL,
 		"-frames:v", "1",
 		"-q:v", "3",
@@ -45,7 +75,11 @@ func (f *FFmpeg) ExtractRTSPFrame(ctx context.Context, rtspURL string) ([]byte, 
 	cmd.Stdout = &out
 	cmd.Stderr = &errBuf
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("ffmpeg rtsp snapshot: %w (%s)", err, errBuf.String())
+		redacted := redactFFmpegOutput(errBuf.String(), rtspURL, f.RedactTokens)
+		return nil, fmt.Errorf("ffmpeg rtsp snapshot: %w (%s)", err, redacted)
+	}
+	if out.Len() == 0 {
+		return nil, errors.New("ffmpeg rtsp snapshot produced 0-byte JPEG output")
 	}
 	return out.Bytes(), nil
 }
@@ -62,7 +96,7 @@ func (f *FFmpeg) GenerateThumbnail(ctx context.Context, inputPath, outputPath st
 	var errBuf bytes.Buffer
 	cmd.Stderr = &errBuf
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("ffmpeg thumbnail: %w (%s)", err, errBuf.String())
+		return fmt.Errorf("ffmpeg thumbnail: %w (%s)", err, redactFFmpegOutput(errBuf.String(), "", f.RedactTokens))
 	}
 	return nil
 }
@@ -91,7 +125,7 @@ func (f *FFmpeg) AssembleTimelapse(ctx context.Context, framesDir, outputPath st
 	var errBuf bytes.Buffer
 	cmd.Stderr = &errBuf
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("ffmpeg assemble timelapse: %w (%s)", err, errBuf.String())
+		return fmt.Errorf("ffmpeg assemble timelapse: %w (%s)", err, redactFFmpegOutput(errBuf.String(), "", f.RedactTokens))
 	}
 	return nil
 }
@@ -108,7 +142,28 @@ func (f *FFmpeg) ApplyRotationMetadata(ctx context.Context, inputPath, outputPat
 	var errBuf bytes.Buffer
 	cmd.Stderr = &errBuf
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("ffmpeg rotate metadata: %w (%s)", err, errBuf.String())
+		return fmt.Errorf("ffmpeg rotate metadata: %w (%s)", err, redactFFmpegOutput(errBuf.String(), "", f.RedactTokens))
 	}
 	return nil
+}
+
+func redactFFmpegOutput(stderr, rtspURL string, extraTokens []string) string {
+	s := strings.TrimSpace(stderr)
+	if s == "" {
+		return ""
+	}
+	s = urlUserInfoPattern.ReplaceAllString(s, "$1://***@")
+	if rtspURL != "" {
+		if u, err := url.Parse(rtspURL); err == nil && u.User != nil {
+			if pass, ok := u.User.Password(); ok && pass != "" {
+				s = strings.ReplaceAll(s, pass, "[REDACTED]")
+			}
+		}
+	}
+	for _, tok := range extraTokens {
+		if tok != "" {
+			s = strings.ReplaceAll(s, tok, "[REDACTED]")
+		}
+	}
+	return s
 }

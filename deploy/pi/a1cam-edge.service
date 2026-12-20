@@ -8,6 +8,7 @@ Type=notify
 User=a1cam
 Group=a1cam
 SupplementaryGroups=video render
+EnvironmentFile=-/etc/a1cam/edge.env
 ExecStart=/usr/local/bin/a1cam-edge -config /etc/a1cam/edge.yaml
 Restart=always
 RestartSec=3
@@ -15,12 +16,29 @@ WatchdogSec=30
 KillMode=control-group
 TimeoutStopSec=10
 
-# Sandboxing while retaining CSI camera, vcgencmd, & thermal sysfs access
+# CSI-safe sandboxing: retains /dev/video*, /dev/vchiq, /dev/dma_heap, vcgencmd, & thermal sysfs
+# (PrivateDevices and MemoryDenyWriteExecute are intentionally unset for CSI/VideoCore IV access)
+CapabilityBoundingSet=
+AmbientCapabilities=
 NoNewPrivileges=true
+UMask=0077
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+TasksMax=64
 ReadOnlyPaths=/etc/a1cam
+
 # Covers Go daemon + child rpicam-vid + ffmpeg inside the same cgroup on 512 MB Pi Zero 2 W
 MemoryHigh=256M
 MemoryMax=340M

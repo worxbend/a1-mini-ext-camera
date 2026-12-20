@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/auth"
 	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/hub"
+	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/media"
 	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/store"
 	"github.com/worxbend/a1-mini-ext-camera/pkg/protocol"
 )
@@ -25,7 +28,7 @@ func (s *Server) toCameraView(cam store.Camera) cameraView {
 	return cameraView{
 		Camera:     cam,
 		StreamPath: cam.StreamPath(),
-		Runtime:    s.deps.Hub.Runtime(cam.ID),
+		Runtime:    s.cameraRuntime(cam.ID),
 	}
 }
 
@@ -136,6 +139,35 @@ func (s *Server) handlePatchCamera(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteCamera(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	cam, err := s.deps.Store.GetCamera(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "camera not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "load camera failed"})
+		return
+	}
+
+	if s.deps.Hub.Runtime(id).Recording && s.deps.MediaMTX != nil {
+		if recErr := s.deps.MediaMTX.SetRecording(r.Context(), cam.StreamPath(), false); recErr != nil {
+			s.deps.Logger.Warn("stop recording during camera delete failed", "camera", cam.Slug, "error", recErr)
+		}
+	}
+
+	s.deps.Hub.RemoveCamera(id)
+	if s.deps.Tokens != nil {
+		s.deps.Tokens.RevokeCamera(id)
+	}
+
+	if s.deps.Media != nil {
+		if err := s.deps.Media.DeleteCameraMedia(r.Context(), cam); err != nil {
+			s.deps.Logger.Error("camera storage cleanup failed", "camera", cam.Slug, "error", err)
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to clean up camera media storage"})
+			return
+		}
+	}
+
 	if err := s.deps.Store.DeleteCamera(r.Context(), id); errors.Is(err, store.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "camera not found"})
 		return
@@ -160,6 +192,12 @@ func (s *Server) handleRotateCameraToken(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "rotate token failed"})
 		return
 	}
+
+	s.deps.Hub.DisconnectEdge(id)
+	if s.deps.Tokens != nil {
+		s.deps.Tokens.RevokeCamera(id)
+	}
+
 	writeJSON(w, http.StatusOK, map[string]string{"token": plain})
 }
 
@@ -177,7 +215,7 @@ func (s *Server) handleWatchStart(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ViewerID string `json:"viewer_id"`
 	}
-	_ = decodeJSON(w, r, &req, 8<<10) // optional body
+	_ = decodeOptionalJSON(r, &req, 8<<10)
 	viewerID := strings.TrimSpace(req.ViewerID)
 	if viewerID == "" {
 		viewerID = uuid.NewString()
@@ -196,7 +234,7 @@ func (s *Server) handleWatchStart(w http.ResponseWriter, r *http.Request) {
 		"playback_token": playToken,
 		"whep_url":       fmt.Sprintf("/whep/%s/whep", streamPath),
 		"hls_url":        fmt.Sprintf("/hls/%s/index.m3u8?token=%s", streamPath, playToken),
-		"runtime":        s.deps.Hub.Runtime(cam.ID),
+		"runtime":        s.cameraRuntime(cam.ID),
 	})
 }
 
@@ -349,4 +387,85 @@ func (s *Server) setRecording(w http.ResponseWriter, r *http.Request, enabled bo
 	}
 	s.deps.Hub.SetRecording(cam.ID, enabled)
 	writeJSON(w, http.StatusOK, map[string]any{"recording": enabled})
+}
+
+func (s *Server) handleStartTimelapse(w http.ResponseWriter, r *http.Request) {
+	cam, err := s.deps.Store.GetCamera(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "camera not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "load camera failed"})
+		return
+	}
+
+	var req protocol.StartTimelapseRequest
+	if err := decodeOptionalJSON(r, &req, 16<<10); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	if err := req.Validate(); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	status, err := s.deps.Media.StartManualTimelapse(r.Context(), cam, req)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to start timelapse"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"timelapse": status})
+}
+
+func (s *Server) handleStopTimelapse(w http.ResponseWriter, r *http.Request) {
+	cam, err := s.deps.Store.GetCamera(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "camera not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "load camera failed"})
+		return
+	}
+
+	var req protocol.StopTimelapseRequest
+	if err := decodeOptionalJSON(r, &req, 8<<10); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+
+	item, err := s.deps.Media.FinishManualTimelapse(r.Context(), cam, req.Discard)
+	if errors.Is(err, media.ErrNoActiveTimelapse) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	if err != nil {
+		s.deps.Logger.Warn("finish manual timelapse failed", "camera", cam.Slug, "error", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to finalize timelapse"})
+		return
+	}
+	if req.Discard {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "discarded"})
+		return
+	}
+	resp := map[string]any{"status": "stopped"}
+	if item != nil {
+		resp["item"] = item
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func decodeOptionalJSON(r *http.Request, dst any, maxBytes int64) error {
+	if r.Body == nil {
+		return nil
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, maxBytes))
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
