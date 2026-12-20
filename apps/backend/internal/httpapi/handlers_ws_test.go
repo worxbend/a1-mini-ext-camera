@@ -250,3 +250,259 @@ func TestBrowserWebSocketCSRFInitialStatusAndLiveFanOut(t *testing.T) {
 		t.Fatalf("unexpected live fan-out event: %+v", liveEv)
 	}
 }
+
+func TestBrowserWebSocketClosedOnLogoutAndPasswordRotation(t *testing.T) {
+	t.Parallel()
+
+	env := newTestEnv(t)
+	ts := httptest.NewServer(env.srv)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/v1/events"
+
+	dialBrowserWS := func(t *testing.T, cookie *http.Cookie) *websocket.Conn {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{
+				"Cookie":         {cookie.String()},
+				"Origin":         {"https://cam.example.com"},
+				"Sec-Fetch-Site": {"same-origin"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("dial browser WS: %v", err)
+		}
+		return conn
+	}
+
+	assertClosedPromptly := func(t *testing.T, conn *websocket.Conn, label string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _, err := conn.Read(ctx)
+		if err == nil {
+			t.Fatalf("%s: expected WS connection to close, but read succeeded", label)
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("%s: timed out waiting for WS close: %v", label, err)
+		}
+	}
+
+	// 1. Logout immediately closes only the logged-out session's /ws/v1/events stream.
+	sessA := loginSession(t, env.srv, "admin", "test-admin-password")
+	sessB := loginSession(t, env.srv, "admin", "test-admin-password")
+	connA := dialBrowserWS(t, sessA)
+	defer func() { _ = connA.CloseNow() }()
+	connB := dialBrowserWS(t, sessB)
+	defer func() { _ = connB.CloseNow() }()
+
+	if rec := doAuthReq(env.srv, sessA, http.MethodPost, "/api/v1/auth/logout", ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("logout = %d", rec.Code)
+	}
+	assertClosedPromptly(t, connA, "logout sessA")
+
+	// sessB remains open and continues receiving live events.
+	env.hub.Broadcast(protocol.BrowserEvent{
+		Type:    protocol.BrowserEventAlert,
+		Payload: map[string]string{"msg": "still alive"},
+	})
+	readCtx, readCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, data, err := connB.Read(readCtx)
+	readCancel()
+	if err != nil || !strings.Contains(string(data), "still alive") {
+		t.Fatalf("expected sessB WS to remain open after sessA logout: data=%q err=%v", string(data), err)
+	}
+
+	// 2. Password rotation immediately closes all existing /ws/v1/events connections for the user.
+	sessC := loginSession(t, env.srv, "admin", "test-admin-password")
+	connC := dialBrowserWS(t, sessC)
+	defer func() { _ = connC.CloseNow() }()
+
+	rec := doAuthReq(env.srv, sessC, http.MethodPost, "/api/v1/auth/password", `{"current_password":"test-admin-password","new_password":"rotated-strong-pass"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("change password = %d: %s", rec.Code, rec.Body.String())
+	}
+	assertClosedPromptly(t, connB, "password change closes sessB")
+	assertClosedPromptly(t, connC, "password change closes old sessC")
+}
+
+func TestEdgeWebSocketSendCloseLargePayloadAndDeleteRotationRace(t *testing.T) {
+	t.Parallel()
+
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	plainTok, tokHash, err := auth.GenerateCameraToken()
+	if err != nil {
+		t.Fatalf("GenerateCameraToken: %v", err)
+	}
+	cam, err := env.st.CreateCamera(ctx, "Edge Large Cam", "edge-large-cam", tokHash)
+	if err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+
+	ts := httptest.NewServer(env.srv)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/agent/v1/ws"
+
+	dialEdge := func(tok string) (*websocket.Conn, *http.Response, error) {
+		dCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return websocket.Dial(dCtx, wsURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": []string{"Bearer " + tok}},
+		})
+	}
+
+	conn, _, err := dialEdge(plainTok)
+	if err != nil {
+		t.Fatalf("dial edge: %v", err)
+	}
+	defer func() { _ = conn.CloseNow() }()
+
+	// Wait until Hub registers edge.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !env.hub.IsOnline(cam.ID) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !env.hub.IsOnline(cam.ID) {
+		t.Fatal("edge did not become online")
+	}
+
+	// 1. Test wsEdgeSender.Send by pushing a command from Hub to the live WS edge client.
+	if err := env.hub.SendCommandWithID(cam.ID, protocol.TypeStopStream, "cmd-stop-1", nil); err != nil {
+		t.Fatalf("hub.SendCommandWithID: %v", err)
+	}
+	rCtx, rCancel := context.WithTimeout(ctx, 2*time.Second)
+	_, msgBytes, err := conn.Read(rCtx)
+	rCancel()
+	if err != nil {
+		t.Fatalf("edge read command: %v", err)
+	}
+	var recvEnv protocol.Envelope
+	if err := json.Unmarshal(msgBytes, &recvEnv); err != nil || recvEnv.Type != protocol.TypeStopStream || recvEnv.RequestID != "cmd-stop-1" {
+		t.Fatalf("unexpected envelope received by edge: %s (err=%v)", string(msgBytes), err)
+	}
+
+	// 2. Large StreamStateEvent payload (~96 KiB < 128 KiB read limit) must succeed without dropping session.
+	largeDetail := strings.Repeat("stderr-line-with-escaped-\"quotes\"\\n", 2600) // ~91 KiB
+	largeEnv, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{
+		Status: protocol.StreamStatusError,
+		Detail: largeDetail,
+	})
+	largeBytes, _ := json.Marshal(largeEnv)
+	if len(largeBytes) <= 32<<10 || len(largeBytes) >= edgeWSReadLimitBytes {
+		t.Fatalf("unexpected test payload size %d (want between 32 KiB and 128 KiB)", len(largeBytes))
+	}
+	wCtx, wCancel := context.WithTimeout(ctx, 2*time.Second)
+	if err := conn.Write(wCtx, websocket.MessageText, largeBytes); err != nil {
+		wCancel()
+		t.Fatalf("write large stream_state: %v", err)
+	}
+	wCancel()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if rt := env.hub.Runtime(cam.ID); rt.Stream == protocol.StreamStatusError && len(rt.StreamError) == len(largeDetail) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if rt := env.hub.Runtime(cam.ID); rt.Stream != protocol.StreamStatusError || len(rt.StreamError) != len(largeDetail) {
+		t.Fatalf("large StreamStateEvent not applied: status=%s detailLen=%d", rt.Stream, len(rt.StreamError))
+	}
+
+	// 3. Test wsEdgeSender.Close via DisconnectEdge (closes WS promptly).
+	env.hub.DisconnectEdge(cam.ID)
+	cCtx, cCancel := context.WithTimeout(ctx, 2*time.Second)
+	_, _, err = conn.Read(cCtx)
+	timedOut := cCtx.Err() != nil
+	cCancel()
+	if err == nil || timedOut {
+		t.Fatalf("expected DisconnectEdge to close edge WS promptly, err=%v timedOut=%v", err, timedOut)
+	}
+
+	// 4. Test wsEdgeSender.Close via RemoveCamera.
+	conn2, _, err := dialEdge(plainTok)
+	if err != nil {
+		t.Fatalf("redial edge: %v", err)
+	}
+	defer func() { _ = conn2.CloseNow() }()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !env.hub.IsOnline(cam.ID) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	env.hub.RemoveCamera(cam.ID)
+	cCtx, cCancel = context.WithTimeout(ctx, 2*time.Second)
+	_, _, err = conn2.Read(cCtx)
+	timedOut = cCtx.Err() != nil
+	cCancel()
+	if err == nil || timedOut {
+		t.Fatalf("expected RemoveCamera to close edge WS promptly, err=%v timedOut=%v", err, timedOut)
+	}
+
+	// 5. Concurrent token rotation and camera deletion reject/evict racing edge reconnects cleanly.
+	cookie := loginSession(t, env.srv, "admin", "test-admin-password")
+	rotRec := doAuthReq(env.srv, cookie, http.MethodPost, "/api/v1/cameras/"+cam.ID+"/rotate-token", "")
+	if rotRec.Code != http.StatusOK {
+		t.Fatalf("rotate-token = %d: %s", rotRec.Code, rotRec.Body.String())
+	}
+	var rotResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rotRec.Body.Bytes(), &rotResp)
+
+	// Old token must be rejected.
+	if c, resp, err := dialEdge(plainTok); err == nil {
+		_ = c.CloseNow()
+		t.Fatal("expected old rotated token to be rejected")
+	} else if resp != nil && resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for rotated token, got %d", resp.StatusCode)
+	}
+
+	// Concurrent delete while edge connects with the new token -> no lingering online session.
+	delDone := make(chan int, 1)
+	go func() {
+		r := doAuthReq(env.srv, cookie, http.MethodDelete, "/api/v1/cameras/"+cam.ID, "")
+		delDone <- r.Code
+	}()
+	for i := 0; i < 6; i++ {
+		if c, _, dErr := dialEdge(rotResp.Token); dErr == nil {
+			_ = c.CloseNow()
+		}
+	}
+	if code := <-delDone; code != http.StatusNoContent {
+		t.Fatalf("DELETE camera = %d, want 204", code)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && env.hub.IsOnline(cam.ID) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if env.hub.IsOnline(cam.ID) {
+		t.Fatal("deleted camera must not retain an online edge session")
+	}
+
+	// 6. Test wsEdgeSender.Close via Hub.Close.
+	plainTok3, tokHash3, _ := auth.GenerateCameraToken()
+	cam3, err := env.st.CreateCamera(ctx, "Edge Close Cam", "edge-close-cam", tokHash3)
+	if err != nil {
+		t.Fatalf("CreateCamera cam3: %v", err)
+	}
+	conn3, _, err := dialEdge(plainTok3)
+	if err != nil {
+		t.Fatalf("dial edge cam3: %v", err)
+	}
+	defer func() { _ = conn3.CloseNow() }()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !env.hub.IsOnline(cam3.ID) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	env.hub.Close()
+	cCtx, cCancel = context.WithTimeout(ctx, 2*time.Second)
+	_, _, err = conn3.Read(cCtx)
+	timedOut = cCtx.Err() != nil
+	cCancel()
+	if err == nil || timedOut {
+		t.Fatalf("expected Hub.Close to close edge WS promptly, err=%v timedOut=%v", err, timedOut)
+	}
+}

@@ -246,6 +246,8 @@ export function App() {
           if (shouldResyncOnOpen) {
             shouldResyncOnOpen = false;
             syncCameras();
+            setMediaVersion((n) => n + 1);
+            setAlertVersion((n) => n + 1);
           }
         };
 

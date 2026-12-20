@@ -2,6 +2,7 @@ package media
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -21,6 +22,9 @@ func (m *Manager) RunDailyBackup(ctx context.Context) error {
 	}
 	defer m.wg.Done()
 
+	workCtx, cancelWork := m.bindWorkContext(ctx)
+	defer cancelWork()
+
 	tmpDir, err := m.tmpDir()
 	if err != nil {
 		return fmt.Errorf("create backup tmp dir: %w", err)
@@ -29,7 +33,7 @@ func (m *Manager) RunDailyBackup(ctx context.Context) error {
 	tmpPath := filepath.Join(tmpDir, fmt.Sprintf("backup-%d.db.zst", now.UnixNano()))
 	defer func() { _ = os.Remove(tmpPath) }()
 
-	size, err := m.store.BackupZstd(ctx, tmpPath)
+	size, err := m.store.BackupZstd(workCtx, tmpPath)
 	if err != nil {
 		return err
 	}
@@ -40,12 +44,12 @@ func (m *Manager) RunDailyBackup(ctx context.Context) error {
 	defer func() { _ = f.Close() }()
 
 	key := storage.BuildBackupKey(m.keyPrefix, now)
-	if err := m.mediaStore.Put(ctx, key, f, size, "application/zstd"); err != nil {
+	if err := m.mediaStore.Put(workCtx, key, f, size, "application/zstd"); err != nil {
 		return fmt.Errorf("upload sqlite backup %q: %w", key, err)
 	}
 	m.logger.Info("uploaded daily SQLite backup", "key", key, "size_bytes", size)
 
-	if err := m.pruneOldBackups(ctx, now); err != nil {
+	if err := m.pruneOldBackups(workCtx, now); err != nil {
 		m.logger.Warn("prune old sqlite backups failed", "error", err)
 	}
 	return nil
@@ -60,9 +64,6 @@ func (m *Manager) pruneOldBackups(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	if len(objects) <= 1 {
-		return nil
-	}
 
 	type datedBackup struct {
 		obj storage.ObjectMeta
@@ -70,10 +71,17 @@ func (m *Manager) pruneOldBackups(ctx context.Context, now time.Time) error {
 	}
 	dated := make([]datedBackup, 0, len(objects))
 	for _, obj := range objects {
+		ts, ok := parseBackupTimestamp(obj.Key)
+		if !ok {
+			continue
+		}
 		dated = append(dated, datedBackup{
 			obj: obj,
-			ts:  backupTimestamp(obj),
+			ts:  ts,
 		})
+	}
+	if len(dated) <= 1 {
+		return nil
 	}
 
 	// Sort newest-first so index 0 is always retained.
@@ -84,13 +92,14 @@ func (m *Manager) pruneOldBackups(ctx context.Context, now time.Time) error {
 		return dated[i].obj.Key > dated[j].obj.Key
 	})
 
-	cutoff := now.Add(-time.Duration(m.backupKeepDays) * 24 * time.Hour)
+	todayUTC := now.UTC().Truncate(24 * time.Hour)
+	cutoff := todayUTC.AddDate(0, 0, -(m.backupKeepDays - 1))
 	for _, b := range dated[1:] {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if b.ts.Before(cutoff) {
-			if err := m.mediaStore.Delete(ctx, b.obj.Key); err != nil {
+			if err := m.mediaStore.Delete(ctx, b.obj.Key); err != nil && !errors.Is(err, storage.ErrNotFound) {
 				m.logger.Warn("delete expired sqlite backup failed", "key", b.obj.Key, "error", err)
 			}
 		}
@@ -98,13 +107,15 @@ func (m *Manager) pruneOldBackups(ctx context.Context, now time.Time) error {
 	return nil
 }
 
-func backupTimestamp(obj storage.ObjectMeta) time.Time {
-	base := path.Base(obj.Key)
-	if strings.HasPrefix(base, "a1cam-") && strings.HasSuffix(base, ".db.zst") {
-		dateStr := strings.TrimSuffix(strings.TrimPrefix(base, "a1cam-"), ".db.zst")
-		if parsed, err := time.Parse("2006-01-02", dateStr); err == nil {
-			return parsed.UTC()
-		}
+func parseBackupTimestamp(key string) (time.Time, bool) {
+	base := path.Base(key)
+	if !strings.HasPrefix(base, "a1cam-") || !strings.HasSuffix(base, ".db.zst") {
+		return time.Time{}, false
 	}
-	return obj.LastModified.UTC()
+	dateStr := strings.TrimSuffix(strings.TrimPrefix(base, "a1cam-"), ".db.zst")
+	parsed, err := time.Parse("2006-01-02", dateStr)
+	if err != nil || parsed.IsZero() {
+		return time.Time{}, false
+	}
+	return parsed.UTC(), true
 }

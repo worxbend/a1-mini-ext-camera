@@ -138,7 +138,10 @@ func TestStreamProfileAndControlsValidation(t *testing.T) {
 		t.Fatalf("180 deg split mismatch: hw=%d display=%d", c180.HardwareRotationDeg(), c180.DisplayRotationDeg())
 	}
 
-	// TimelapseConfig Normalize & Validate
+	// TimelapseConfig Default, Normalize & Validate
+	if err := DefaultTimelapseConfig().Validate(); err != nil {
+		t.Fatalf("DefaultTimelapseConfig().Validate() failed: %v", err)
+	}
 	if norm := (TimelapseConfig{IntervalSec: 30, OutputFPS: 24}).Normalize(); norm.TriggerMode != "layer" {
 		t.Fatalf("TimelapseConfig.Normalize().TriggerMode = %q, want layer", norm.TriggerMode)
 	}
@@ -148,8 +151,20 @@ func TestStreamProfileAndControlsValidation(t *testing.T) {
 	if err := (TimelapseConfig{TriggerMode: "layer", IntervalSec: 4, OutputFPS: 24}).Validate(); err == nil {
 		t.Fatal("expected interval_sec < 5 to fail")
 	}
+	if err := (TimelapseConfig{TriggerMode: "layer", IntervalSec: 3601, OutputFPS: 24}).Validate(); err == nil {
+		t.Fatal("expected interval_sec > 3600 to fail")
+	}
 	if err := (TimelapseConfig{TriggerMode: "layer", IntervalSec: 30, OutputFPS: 9}).Validate(); err == nil {
 		t.Fatal("expected output_fps < 10 to fail")
+	}
+	if err := (TimelapseConfig{TriggerMode: "layer", IntervalSec: 30, OutputFPS: 61}).Validate(); err == nil {
+		t.Fatal("expected output_fps > 60 to fail")
+	}
+	if err := (TimelapseConfig{TriggerMode: "both", IntervalSec: 5, OutputFPS: 10}).Validate(); err != nil {
+		t.Fatalf("expected lower boundary TimelapseConfig valid, got %v", err)
+	}
+	if err := (TimelapseConfig{TriggerMode: "interval", IntervalSec: 3600, OutputFPS: 60}).Validate(); err != nil {
+		t.Fatalf("expected upper boundary TimelapseConfig valid, got %v", err)
 	}
 }
 
@@ -210,6 +225,11 @@ func TestStartStreamCommandValidateAndSRTStreamID(t *testing.T) {
 		".cam.example.com:8890",
 		"cam..example.com:8890",
 		"cam.example.com.:8890",
+		"-bad.example.com:8890",
+		"bad-.example.com:8890",
+		"cam.-bad.example.com:8890",
+		"cam.bad-.example.com:8890",
+		"-.example.com:8890",
 		"[fe80::1%eth0]:8890",
 	} {
 		c := valid
@@ -315,6 +335,48 @@ func TestCommandAndEnumValidators(t *testing.T) {
 	}
 	if err := TimelapseTriggerMode("manual").Validate(); err == nil {
 		t.Fatal("expected invalid TimelapseTriggerMode rejected")
+	}
+
+	// StreamStatus & StreamStateEvent
+	for _, st := range []StreamStatus{StreamStatusIdle, StreamStatusStarting, StreamStatusLive, StreamStatusStopping, StreamStatusError} {
+		if err := st.Validate(); err != nil {
+			t.Fatalf("StreamStatus(%q) should be valid: %v", st, err)
+		}
+		if err := (StreamStateEvent{Status: st, Detail: "pipeline detail\nline 2"}).Validate(); err != nil {
+			t.Fatalf("StreamStateEvent(%q) should be valid: %v", st, err)
+		}
+	}
+	for _, badStatus := range []StreamStatus{"", "running", "LIVE", "unknown"} {
+		if err := badStatus.Validate(); err == nil {
+			t.Fatalf("expected StreamStatus(%q) rejected", badStatus)
+		}
+		if err := (StreamStateEvent{Status: badStatus}).Validate(); err == nil {
+			t.Fatalf("expected StreamStateEvent with status %q rejected", badStatus)
+		}
+	}
+	if err := (StreamStateEvent{Status: StreamStatusError, Detail: "bad\x00detail"}).Validate(); err == nil {
+		t.Fatal("expected StreamStateEvent with null byte in Detail rejected")
+	}
+
+	// FrameResultStatus & FrameResultPayload
+	for _, fr := range []FrameResultStatus{FrameResultUploaded, FrameResultBusyStreaming, FrameResultError} {
+		if err := fr.Validate(); err != nil {
+			t.Fatalf("FrameResultStatus(%q) should be valid: %v", fr, err)
+		}
+		if err := (FrameResultPayload{Status: fr, Detail: "stderr line 1\nline 2"}).Validate(); err != nil {
+			t.Fatalf("FrameResultPayload(%q) should be valid: %v", fr, err)
+		}
+	}
+	for _, badFR := range []FrameResultStatus{"", "ok", "UPLOADED", "unknown"} {
+		if err := badFR.Validate(); err == nil {
+			t.Fatalf("expected FrameResultStatus(%q) rejected", badFR)
+		}
+		if err := (FrameResultPayload{Status: badFR}).Validate(); err == nil {
+			t.Fatalf("expected FrameResultPayload with status %q rejected", badFR)
+		}
+	}
+	if err := (FrameResultPayload{Status: FrameResultError, Detail: "bad\x00detail"}).Validate(); err == nil {
+		t.Fatal("expected FrameResultPayload with null byte in Detail rejected")
 	}
 
 	// UpdateControlsCommand
@@ -653,6 +715,65 @@ func TestPrinterStateApplyDeltaSemantics(t *testing.T) {
 		}
 	})
 
+	t.Run("partial deltas preceding initial RUNNING or PREPARE preserve job metadata", func(t *testing.T) {
+		for _, firstState := range []string{"RUNNING", "PREPARE"} {
+			var state PrinterState
+			// Initial partial deltas arrive before gcode_state under read-only Bambu MQTT.
+			state.ApplyDelta(PrinterDelta{
+				SubtaskName:   strPtr("InitialBenchy.3mf"),
+				LayerNum:      intPtr(24),
+				TotalLayerNum: intPtr(150),
+				ProgressPct:   intPtr(16),
+				RemainingMin:  intPtr(38),
+			}, t0)
+
+			state.ApplyDelta(PrinterDelta{
+				GCodeState: strPtr(firstState),
+			}, t0.Add(time.Second))
+
+			if state.GCodeState != firstState ||
+				state.SubtaskName != "InitialBenchy.3mf" ||
+				state.LayerNum != 24 ||
+				state.TotalLayerNum != 150 ||
+				state.ProgressPct != 16 ||
+				state.RemainingMin != 38 {
+				t.Fatalf("initial transition '' -> %s wiped partial-delta metadata: %+v", firstState, state)
+			}
+		}
+
+		// Known prior states IDLE/FINISH/FAILED -> RUNNING must still reset stale fields.
+		for _, prev := range []string{"IDLE", "FINISH", "FAILED"} {
+			var state PrinterState
+			state.GCodeState = prev
+			state.SubtaskName = "StaleJob.3mf"
+			state.LayerNum = 90
+			state.TotalLayerNum = 100
+			state.ProgressPct = 90
+			state.RemainingMin = 5
+
+			state.ApplyDelta(PrinterDelta{GCodeState: strPtr("RUNNING")}, t0.Add(2*time.Second))
+			if state.GCodeState != "RUNNING" || state.SubtaskName != "" || state.LayerNum != 0 || state.TotalLayerNum != 0 || state.ProgressPct != 0 || state.RemainingMin != 0 {
+				t.Fatalf("%s -> RUNNING did not reset stale fields: %+v", prev, state)
+			}
+		}
+
+		// Known non-PREPARE prior states -> PREPARE must still reset stale fields.
+		for _, prev := range []string{"IDLE", "RUNNING", "PAUSE", "FINISH", "FAILED"} {
+			var state PrinterState
+			state.GCodeState = prev
+			state.SubtaskName = "StaleJob.3mf"
+			state.LayerNum = 40
+			state.TotalLayerNum = 100
+			state.ProgressPct = 40
+			state.RemainingMin = 18
+
+			state.ApplyDelta(PrinterDelta{GCodeState: strPtr("PREPARE")}, t0.Add(3*time.Second))
+			if state.GCodeState != "PREPARE" || state.SubtaskName != "" || state.LayerNum != 0 || state.TotalLayerNum != 0 || state.ProgressPct != 0 || state.RemainingMin != 0 {
+				t.Fatalf("%s -> PREPARE did not reset stale fields: %+v", prev, state)
+			}
+		}
+	})
+
 	t.Run("clamps progress and negative counters", func(t *testing.T) {
 		var state PrinterState
 		state.ApplyDelta(PrinterDelta{
@@ -714,12 +835,57 @@ func TestAPIDTOValidators(t *testing.T) {
 	if err := (UpdateAlertRuleRequest{ThresholdValue: f64Ptr(math.NaN())}).Validate(); err == nil {
 		t.Fatal("expected NaN threshold rejected")
 	}
-	if err := (UpdateAlertRuleRequest{CooldownSec: intPtr(-1)}).Validate(); err == nil {
-		t.Fatal("expected negative cooldown rejected")
+	for _, okThresh := range []float64{1, 50, 100} {
+		if err := (UpdateAlertRuleRequest{ThresholdValue: f64Ptr(okThresh)}).Validate(); err != nil {
+			t.Fatalf("expected UpdateAlertRuleRequest threshold %v valid, got %v", okThresh, err)
+		}
 	}
-	if err := (StartTimelapseRequest{IntervalSec: 3}).Validate(); err == nil {
-		t.Fatal("expected interval < 5 rejected")
+	for _, badThresh := range []float64{-1, 0, 0.99, 100.01, 500, math.Inf(1), math.Inf(-1)} {
+		if err := (UpdateAlertRuleRequest{ThresholdValue: f64Ptr(badThresh)}).Validate(); err == nil {
+			t.Fatalf("expected UpdateAlertRuleRequest threshold %v rejected", badThresh)
+		}
 	}
+	for _, okCool := range []int{0, 300, 7 * 24 * 3600} {
+		if err := (UpdateAlertRuleRequest{CooldownSec: intPtr(okCool)}).Validate(); err != nil {
+			t.Fatalf("expected cooldown %d valid, got %v", okCool, err)
+		}
+		if err := (UpdateAlertRuleRequest{CooldownSec: intPtr(okCool)}).ValidateForRule(AlertRulePiOverheat); err != nil {
+			t.Fatalf("expected ValidateForRule cooldown %d valid, got %v", okCool, err)
+		}
+	}
+	for _, badCool := range []int{-1, 7*24*3600 + 1} {
+		if err := (UpdateAlertRuleRequest{CooldownSec: intPtr(badCool)}).Validate(); err == nil {
+			t.Fatalf("expected cooldown %d rejected", badCool)
+		}
+		if err := (UpdateAlertRuleRequest{CooldownSec: intPtr(badCool)}).ValidateForRule(AlertRulePiOverheat); err == nil {
+			t.Fatalf("expected ValidateForRule cooldown %d rejected", badCool)
+		}
+	}
+
+	// StartTimelapseRequest boundary and trigger_mode validation
+	for _, validReq := range []StartTimelapseRequest{
+		{},
+		{TriggerMode: string(TimelapseTriggerLayer), IntervalSec: 5, OutputFPS: 10},
+		{TriggerMode: string(TimelapseTriggerInterval), IntervalSec: 3600, OutputFPS: 60},
+		{TriggerMode: string(TimelapseTriggerBoth), IntervalSec: 30, OutputFPS: 24},
+	} {
+		if err := validReq.Validate(); err != nil {
+			t.Fatalf("expected StartTimelapseRequest %+v valid, got %v", validReq, err)
+		}
+	}
+	for _, invalidReq := range []StartTimelapseRequest{
+		{IntervalSec: 3},
+		{IntervalSec: 4},
+		{IntervalSec: 3601},
+		{OutputFPS: 9},
+		{OutputFPS: 61},
+		{TriggerMode: "invalid"},
+	} {
+		if err := invalidReq.Validate(); err == nil {
+			t.Fatalf("expected StartTimelapseRequest %+v rejected", invalidReq)
+		}
+	}
+
 	if err := (ChangePasswordRequest{CurrentPassword: "old-password", NewPassword: "short"}).Validate(); err == nil {
 		t.Fatal("expected short new_password rejected")
 	}
@@ -737,6 +903,43 @@ func TestAPIDTOValidators(t *testing.T) {
 	}
 	if err := (MediaMeta{DisplayRotationDeg: 45}).Validate(); err == nil {
 		t.Fatal("expected invalid MediaMeta rotation rejected")
+	}
+	if err := (MediaMeta{Frames: -1}).Validate(); err == nil {
+		t.Fatal("expected negative MediaMeta.Frames rejected")
+	}
+	if err := (MediaMeta{FPS: -1}).Validate(); err == nil {
+		t.Fatal("expected negative MediaMeta.FPS rejected")
+	}
+
+	// UpdateCameraControlsRequest validation
+	validProf, _ := PresetProfile("720p24")
+	validMode := StreamModeAlwaysOn
+	badMode := StreamMode("invalid")
+	validTL := DefaultTimelapseConfig()
+	badTL := TimelapseConfig{TriggerMode: "bogus", IntervalSec: 30, OutputFPS: 24}
+	validCtrl := CameraControls{RotationDeg: 90, EV: 0.5, AWB: string(AWBModeDaylight)}
+	badCtrl := CameraControls{RotationDeg: 45}
+	badProf := StreamProfile{Width: 100, Height: 100, FPS: 15, BitrateKbps: 1000, KeyframeSec: 2}
+
+	for _, validReq := range []UpdateCameraControlsRequest{
+		{},
+		{Preset: "1080p15"},
+		{Preset: "720p24", Profile: &validProf, Controls: &validCtrl, Mode: &validMode, TimelapseConfig: &validTL},
+	} {
+		if err := validReq.Validate(); err != nil {
+			t.Fatalf("expected UpdateCameraControlsRequest %+v valid, got %v", validReq, err)
+		}
+	}
+	for _, invalidReq := range []UpdateCameraControlsRequest{
+		{Preset: "4k60"},
+		{Profile: &badProf},
+		{Controls: &badCtrl},
+		{Mode: &badMode},
+		{TimelapseConfig: &badTL},
+	} {
+		if err := invalidReq.Validate(); err == nil {
+			t.Fatalf("expected UpdateCameraControlsRequest %+v rejected", invalidReq)
+		}
 	}
 
 	// Per-rule alert threshold semantics.

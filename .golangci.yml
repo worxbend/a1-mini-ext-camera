@@ -82,11 +82,26 @@ linters:
         linters:
           - gosec
         text: "G118"
+      # workCancel is stored on the struct and called in Shutdown().
+      - path: apps/backend/internal/(alerts/engine|media/manager)\.go
+        linters:
+          - gosec
+        text: "G118"
       - path: apps/backend/internal/store/media\.go
         linters:
           - gosec
         text: "G202"
+      # 0o600/0o700 SQLite DB/WAL/SHM/temp dir permissions and internal backup/restore paths.
+      - path: apps/backend/internal/store/(db|backup)\.go
+        linters:
+          - gosec
+        text: "G302|G304"
       - path: apps/backend/internal/(media|storage)/
+        linters:
+          - gosec
+        text: "G304"
+      # Operator-provided -config YAML path.
+      - path: apps/edge/internal/config/config\.go
         linters:
           - gosec
         text: "G304"

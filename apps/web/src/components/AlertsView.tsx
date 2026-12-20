@@ -1,16 +1,17 @@
-import { createEffect, createMemo, createSignal } from "solid-js";
+import { createEffect, createMemo, createSignal, onSettled } from "solid-js";
 import { For, Show } from "@solidjs/web";
 import { api } from "../lib/api";
-import type {
-  AlertChannel,
-  AlertChannelConfigPatch,
-  AlertChannelKind,
-  AlertEvent,
-  AlertRule,
-  AlertRuleKey,
-  CreateAlertChannelRequest,
-  UpdateAlertChannelRequest,
-  UpdateAlertRuleRequest,
+import {
+  alertRuleThresholdBounds,
+  type AlertChannel,
+  type AlertChannelConfigPatch,
+  type AlertChannelKind,
+  type AlertEvent,
+  type AlertRule,
+  type AlertRuleKey,
+  type CreateAlertChannelRequest,
+  type UpdateAlertChannelRequest,
+  type UpdateAlertRuleRequest,
 } from "../types/protocol";
 
 const RULE_META: Record<AlertRuleKey, { label: string; thresholdUnit?: string }> = {
@@ -54,6 +55,7 @@ function RuleRow(props: {
   const [saving, setSaving] = createSignal(false);
 
   const meta = createMemo(() => RULE_META[props.rule.rule_key] ?? { label: props.rule.rule_key });
+  const bounds = createMemo(() => alertRuleThresholdBounds(props.rule.rule_key));
   const hasThreshold = createMemo(
     () => props.rule.threshold_value !== undefined && props.rule.threshold_value !== null,
   );
@@ -92,8 +94,8 @@ function RuleRow(props: {
             <input
               type="number"
               step="any"
-              min="0"
-              max="1000"
+              min={bounds()?.min}
+              max={bounds()?.max}
               aria-label={`${meta().label} threshold`}
               value={threshold()}
               onInput={(e) => setThreshold(e.currentTarget.value)}
@@ -140,7 +142,6 @@ export function AlertsView(props: { refreshSignal?: number; onToast: (msg: strin
   const [revealSecret, setRevealSecret] = createSignal(false);
   const [adding, setAdding] = createSignal(false);
   const [testingIds, setTestingIds] = createSignal<string[]>([]);
-  const [tick, setTick] = createSignal(0);
 
   // Inline channel edit state
   const [editingChannelId, setEditingChannelId] = createSignal<string | null>(null);
@@ -151,34 +152,36 @@ export function AlertsView(props: { refreshSignal?: number; onToast: (msg: strin
   const [revealEditSecret, setRevealEditSecret] = createSignal(false);
   const [savingEdit, setSavingEdit] = createSignal(false);
 
-  // Initial load + manual channel mutations reload channels, rules, and events
-  createEffect(
-    () => tick(),
-    () => {
-      let stale = false;
-      Promise.all([api.listAlertChannels(), api.listAlertRules(), api.listAlertEvents()])
-        .then(([c, r, e]) => {
-          if (stale) return;
-          setChannels(c.channels);
-          setRules(r.rules);
-          setEvents(e.events);
-        })
-        .catch((err) => {
-          if (!stale) {
-            props.onToast(err instanceof Error ? err.message : "Failed to load alerts");
-          }
-        });
-      return () => {
-        stale = true;
-      };
-    },
-  );
+  // Initial load on mount
+  onSettled(() => {
+    let stale = false;
+    Promise.all([api.listAlertChannels(), api.listAlertRules(), api.listAlertEvents()])
+      .then(([c, r, e]) => {
+        if (stale) return;
+        setChannels(c.channels);
+        setRules(r.rules);
+        setEvents(e.events);
+      })
+      .catch((err) => {
+        if (!stale) {
+          props.onToast(err instanceof Error ? err.message : "Failed to load alerts");
+        }
+      });
+    return () => {
+      stale = true;
+    };
+  });
 
   // Live WS alert refreshes ONLY update alert history so unsaved RuleRow edits stay intact
+  let lastRefreshSig: number | undefined;
   createEffect(
     () => props.refreshSignal ?? 0,
     (sig) => {
-      if (sig === 0) return;
+      if (lastRefreshSig === undefined || sig === lastRefreshSig) {
+        lastRefreshSig = sig;
+        return;
+      }
+      lastRefreshSig = sig;
       let stale = false;
       api
         .listAlertEvents()
@@ -225,12 +228,12 @@ export function AlertsView(props: { refreshSignal?: number; onToast: (msg: strin
 
     setAdding(true);
     try {
-      await api.createAlertChannel(payload);
+      const res = await api.createAlertChannel(payload);
+      setChannels((prev) => [...prev, res.channel]);
       setName("");
       setFieldA("");
       setFieldB("");
       setRevealSecret(false);
-      setTick((n) => n + 1);
       props.onToast("Alert channel added");
     } catch (err) {
       props.onToast(err instanceof Error ? err.message : "Failed to create channel");
@@ -331,7 +334,7 @@ export function AlertsView(props: { refreshSignal?: number; onToast: (msg: strin
     try {
       await api.deleteAlertChannel(ch.id);
       if (editingChannelId() === ch.id) cancelEditChannel();
-      setTick((n) => n + 1);
+      setChannels((prev) => prev.filter((c) => c.id !== ch.id));
       props.onToast("Alert channel deleted");
     } catch (err) {
       props.onToast(err instanceof Error ? err.message : "Delete failed");

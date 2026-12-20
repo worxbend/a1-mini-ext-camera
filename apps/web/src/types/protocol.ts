@@ -36,6 +36,23 @@ export type AlertRuleKey =
   | "camera_offline"
   | "quota_warn";
 
+export interface AlertRuleThresholdBounds {
+  min: number;
+  max: number;
+}
+
+export const ALERT_RULE_THRESHOLD_BOUNDS: Partial<Record<AlertRuleKey, AlertRuleThresholdBounds>> = {
+  quota_warn: { min: 1, max: 100 },
+  pi_overheat: { min: 40, max: 100 },
+};
+
+export function alertRuleThresholdBounds(key: AlertRuleKey): AlertRuleThresholdBounds | undefined {
+  if (!Object.prototype.hasOwnProperty.call(ALERT_RULE_THRESHOLD_BOUNDS, key)) {
+    return undefined;
+  }
+  return ALERT_RULE_THRESHOLD_BOUNDS[key];
+}
+
 export interface StreamProfile {
   preset: string;
   width: number;

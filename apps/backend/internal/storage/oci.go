@@ -3,6 +3,8 @@ package storage
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/oracle/oci-go-sdk/v65/common"
@@ -63,7 +66,7 @@ func NewOCIStore(cfg config.StorageConfig) (*OCIStore, error) {
 			return nil, fmt.Errorf("init OCI instance principal provider: %w", err)
 		}
 	case config.OCIAuthAPIKey:
-		if cfg.OCIConfigPath != "" {
+		if cfg.OCIConfigPath != "" || (cfg.OCIProfile != "" && cfg.OCIProfile != "DEFAULT") {
 			provider = common.CustomProfileConfigProvider(cfg.OCIConfigPath, cfg.OCIProfile)
 		} else {
 			provider = common.DefaultConfigProvider()
@@ -144,7 +147,7 @@ func (s *OCIStore) Put(ctx context.Context, key string, r io.Reader, sizeBytes i
 		return s.putChunked(ctx, key, r, contentType)
 	}
 	if sizeBytes >= s.getMultipartThreshold() {
-		return s.putMultipart(ctx, key, r, contentType)
+		return s.putMultipart(ctx, key, r, sizeBytes, contentType)
 	}
 	if _, isSeeker := r.(io.ReadSeeker); !isSeeker && sizeBytes > s.getBufferRetryLimit() {
 		return s.putChunked(ctx, key, r, contentType)
@@ -235,14 +238,14 @@ func (s *OCIStore) putChunked(ctx context.Context, key string, r io.Reader, cont
 	if pn == 0 {
 		return s.putBufferedBytes(ctx, key, buf[:n], contentType)
 	}
-	return s.putMultipartWithFirstChunk(ctx, key, buf[:n], io.MultiReader(bytes.NewReader(peek[:pn]), r), contentType)
+	return s.putMultipartWithFirstChunk(ctx, key, buf[:n], io.MultiReader(bytes.NewReader(peek[:pn]), r), -1, contentType)
 }
 
-func (s *OCIStore) putMultipart(ctx context.Context, key string, r io.Reader, contentType string) error {
-	return s.putMultipartWithFirstChunk(ctx, key, nil, r, contentType)
+func (s *OCIStore) putMultipart(ctx context.Context, key string, r io.Reader, sizeBytes int64, contentType string) error {
+	return s.putMultipartWithFirstChunk(ctx, key, nil, r, sizeBytes, contentType)
 }
 
-func (s *OCIStore) putMultipartWithFirstChunk(ctx context.Context, key string, firstChunk []byte, r io.Reader, contentType string) error {
+func (s *OCIStore) putMultipartWithFirstChunk(ctx context.Context, key string, firstChunk []byte, r io.Reader, expectedSize int64, contentType string) error {
 	var createResp objectstorage.CreateMultipartUploadResponse
 	err := retryOCI(ctx, func(_ int) error {
 		var callErr error
@@ -283,6 +286,7 @@ func (s *OCIStore) putMultipartWithFirstChunk(ctx context.Context, key string, f
 	}()
 
 	parts := make([]objectstorage.CommitMultipartUploadPartDetails, 0, 8)
+	var totalUploaded int64
 	uploadChunk := func(currentPart int, chunk []byte) error {
 		if currentPart > maxOCIMultipartParts {
 			return fmt.Errorf("multipart upload %q exceeds OCI limit of %d parts", key, maxOCIMultipartParts)
@@ -312,19 +316,26 @@ func (s *OCIStore) putMultipartWithFirstChunk(ctx context.Context, key string, f
 			PartNum: common.Int(currentPart),
 			Etag:    common.String(etag),
 		})
+		totalUploaded += int64(len(chunk))
 		return nil
 	}
 
+	partSize := s.getMultipartPartSize()
+	var buf []byte
 	partNum := 1
 	if len(firstChunk) > 0 {
 		if err := uploadChunk(partNum, firstChunk); err != nil {
 			return err
 		}
 		partNum++
+		if cap(firstChunk) >= int(partSize) {
+			buf = firstChunk[:partSize]
+		}
+		firstChunk = nil
 	}
-
-	partSize := s.getMultipartPartSize()
-	buf := make([]byte, partSize)
+	if buf == nil {
+		buf = make([]byte, partSize)
+	}
 
 	for {
 		n, readErr := io.ReadFull(r, buf)
@@ -340,6 +351,13 @@ func (s *OCIStore) putMultipartWithFirstChunk(ctx context.Context, key string, f
 		if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
 			break
 		}
+	}
+
+	if len(parts) == 0 {
+		return fmt.Errorf("multipart upload %q: empty reader (0 parts)", key)
+	}
+	if expectedSize >= 0 && totalUploaded != expectedSize {
+		return fmt.Errorf("multipart upload %q: uploaded %d bytes, expected %d", key, totalUploaded, expectedSize)
 	}
 
 	err = retryOCI(ctx, func(_ int) error {
@@ -425,10 +443,15 @@ func (s *OCIStore) GetRange(ctx context.Context, key string, br *ByteRange) (*Ob
 	}
 
 	var resp objectstorage.GetObjectResponse
+	var errContentRange string
 	err := retryOCI(ctx, func(_ int) error {
 		var callErr error
 		resp, callErr = s.client.GetObject(ctx, req)
 		if callErr != nil {
+			errContentRange = ""
+			if resp.RawResponse != nil && resp.RawResponse.Header != nil {
+				errContentRange = resp.RawResponse.Header.Get("Content-Range")
+			}
 			if resp.Content != nil && (resp.RawResponse == nil || resp.Content != resp.RawResponse.Body) {
 				_ = resp.Content.Close()
 			}
@@ -442,6 +465,9 @@ func (s *OCIStore) GetRange(ctx context.Context, key string, br *ByteRange) (*Ob
 			return nil, ErrNotFound
 		}
 		if isOCIRangeNotSatisfiable(err) {
+			if total, ok := parseUnsatisfiableContentRange(errContentRange); ok {
+				return nil, &RangeNotSatisfiableError{TotalSize: total}
+			}
 			return nil, ErrRangeNotSatisfiable
 		}
 		return nil, err
@@ -574,6 +600,24 @@ func parseContentRange(header string) (start, end, total int64, ok bool) {
 	return s, e, t, true
 }
 
+func parseUnsatisfiableContentRange(header string) (int64, bool) {
+	// RFC 9110 §14.4 format: "bytes */<complete-length>"
+	trimmed := strings.TrimSpace(header)
+	const prefix = "bytes */"
+	if len(trimmed) < len(prefix) || !strings.EqualFold(trimmed[:len(prefix)], prefix) {
+		return 0, false
+	}
+	totalStr := strings.TrimSpace(trimmed[len(prefix):])
+	if totalStr == "" || totalStr == "*" {
+		return 0, false
+	}
+	total, err := strconv.ParseInt(totalStr, 10, 64)
+	if err != nil || total < 0 {
+		return 0, false
+	}
+	return total, true
+}
+
 func isOCINotFound(err error) bool {
 	var se common.ServiceError
 	return errors.As(err, &se) && se.GetHTTPStatusCode() == http.StatusNotFound
@@ -607,11 +651,30 @@ func isOCIRetryable(err error) bool {
 			return false
 		}
 	}
-	if errors.Is(err, io.ErrUnexpectedEOF) {
+	var (
+		unknownAuthErr x509.UnknownAuthorityError
+		hostnameErr    x509.HostnameError
+		certInvalidErr x509.CertificateInvalidError
+		recordHdrErr   tls.RecordHeaderError
+	)
+	if errors.As(err, &unknownAuthErr) ||
+		errors.As(err, &hostnameErr) ||
+		errors.As(err, &certInvalidErr) ||
+		errors.As(err, &recordHdrErr) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNABORTED) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
 		return true
 	}
 	var ne net.Error
-	return errors.As(err, &ne)
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 func (s *OCIStore) retryOCIWrite(ctx context.Context, fn func(attempt int) error) error {

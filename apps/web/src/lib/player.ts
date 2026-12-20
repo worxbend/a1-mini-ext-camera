@@ -186,6 +186,7 @@ export function attachStreamPlayer(
   let hls: HlsType | null = null;
   let nativeHlsActive = false;
   let nativeHlsRefreshed = false;
+  let loadedNativeHlsUrl: string | null = null;
   let sessionUrl: string | null = null;
   let whepAbort: AbortController | null = null;
   let whepReqTimer: number | null = null;
@@ -276,11 +277,14 @@ export function attachStreamPlayer(
 
   const onNativeHlsError = () => {
     if (stopped || !nativeHlsActive) return;
-    if (!nativeHlsRefreshed && currentHlsUrl && video.src !== currentHlsUrl) {
+    if (!nativeHlsRefreshed && currentHlsUrl && currentHlsUrl !== loadedNativeHlsUrl) {
       nativeHlsRefreshed = true;
+      loadedNativeHlsUrl = currentHlsUrl;
       video.src = currentHlsUrl;
       video.play().catch(() => {});
+      return;
     }
+    opts.onTransport("error", "LL-HLS playback error");
   };
 
   const cleanupHLS = () => {
@@ -288,6 +292,7 @@ export function attachStreamPlayer(
       video.removeEventListener("error", onNativeHlsError);
       nativeHlsActive = false;
       nativeHlsRefreshed = false;
+      loadedNativeHlsUrl = null;
     }
     if (hls) {
       hls.destroy();
@@ -304,6 +309,7 @@ export function attachStreamPlayer(
     if (video.canPlayType("application/vnd.apple.mpegurl")) {
       nativeHlsActive = true;
       nativeHlsRefreshed = false;
+      loadedNativeHlsUrl = currentHlsUrl;
       video.addEventListener("error", onNativeHlsError);
       video.src = currentHlsUrl;
       video.play().catch(() => {});

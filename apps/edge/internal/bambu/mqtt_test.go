@@ -691,3 +691,140 @@ func TestBuildTLSConfigWiresCertificatePinVerification(t *testing.T) {
 		t.Fatalf("expected unpinned TLS config to allow self-signed LAN cert, got %v", err)
 	}
 }
+
+func TestPartialDeltasBeforeFirstGCodeStatePreservedOnStartupAndReconnect(t *testing.T) {
+	t.Parallel()
+
+	for _, firstGCode := range []string{"RUNNING", "PREPARE"} {
+		t.Run("startup_"+firstGCode, func(t *testing.T) {
+			t.Parallel()
+
+			var emitted []protocol.PrinterState
+			client := NewClient(config.PrinterConfig{Enabled: true, Serial: "0309DA000000001"}, slog.New(slog.NewTextHandler(io.Discard, nil)), func(st protocol.PrinterState) {
+				emitted = append(emitted, st)
+			})
+
+			t0 := time.Date(2026, time.December, 20, 10, 0, 0, 0, time.UTC)
+			// Partial deltas arrive before any gcode_state (strictly read-only MQTT, no pushall).
+			if !client.HandleReportBytes([]byte(`{"print":{"subtask_name":"benchy.3mf","layer_num":14,"total_layer_num":120}}`), t0) {
+				t.Fatal("expected initial partial delta to emit")
+			}
+			client.HandleReportBytes([]byte(`{"print":{"mc_percent":25,"mc_remaining_time":42,"nozzle_temper":215.5,"bed_temper":60.0}}`), t0.Add(200*time.Millisecond))
+
+			// First gcode_state packet arrives -> must preserve all prior partial delta fields.
+			if !client.HandleReportBytes([]byte(`{"print":{"gcode_state":"`+firstGCode+`"}}`), t0.Add(400*time.Millisecond)) {
+				t.Fatalf("expected first gcode_state %s to emit immediately", firstGCode)
+			}
+
+			got := emitted[len(emitted)-1]
+			if !got.Connected || got.GCodeState != firstGCode || got.SubtaskName != "benchy.3mf" ||
+				got.LayerNum != 14 || got.TotalLayerNum != 120 || got.ProgressPct != 25 ||
+				got.RemainingMin != 42 || got.NozzleTempC != 215.5 || got.BedTempC != 60.0 {
+				t.Fatalf("partial deltas before initial %s were not preserved: %+v", firstGCode, got)
+			}
+		})
+
+		t.Run("after_disconnect_"+firstGCode, func(t *testing.T) {
+			t.Parallel()
+
+			var emitted []protocol.PrinterState
+			client := NewClient(config.PrinterConfig{Enabled: true, Serial: "0309DA000000001"}, slog.New(slog.NewTextHandler(io.Discard, nil)), func(st protocol.PrinterState) {
+				emitted = append(emitted, st)
+			})
+
+			t0 := time.Date(2026, time.December, 20, 10, 5, 0, 0, time.UTC)
+			client.HandleReportBytes([]byte(`{"print":{"gcode_state":"RUNNING","subtask_name":"old_job.3mf","layer_num":99,"total_layer_num":100,"mc_percent":99}}`), t0)
+
+			// Connection drops -> clears stale state and gcode_state.
+			client.handleConnectionLost(errors.New("broker reset"), t0.Add(100*time.Millisecond))
+
+			// After reconnect, partial deltas arrive BEFORE the first gcode_state packet.
+			if !client.HandleReportBytes([]byte(`{"print":{"subtask_name":"new_job.3mf","layer_num":7,"total_layer_num":80}}`), t0.Add(200*time.Millisecond)) {
+				t.Fatal("expected first post-reconnect delta to emit immediately")
+			}
+			client.HandleReportBytes([]byte(`{"print":{"mc_percent":12,"mc_remaining_time":55,"nozzle_temper":218.0,"bed_temper":62.0}}`), t0.Add(300*time.Millisecond))
+
+			// First post-reconnect gcode_state arrives -> must NOT wipe the partial deltas.
+			if !client.HandleReportBytes([]byte(`{"print":{"gcode_state":"`+firstGCode+`"}}`), t0.Add(400*time.Millisecond)) {
+				t.Fatalf("expected post-reconnect gcode_state %s to emit immediately", firstGCode)
+			}
+
+			got := emitted[len(emitted)-1]
+			if !got.Connected || got.GCodeState != firstGCode || got.SubtaskName != "new_job.3mf" ||
+				got.LayerNum != 7 || got.TotalLayerNum != 80 || got.ProgressPct != 12 ||
+				got.RemainingMin != 55 || got.NozzleTempC != 218.0 || got.BedTempC != 62.0 {
+				t.Fatalf("partial deltas after disconnect before %s were not preserved: %+v", firstGCode, got)
+			}
+		})
+	}
+}
+
+func TestReadOnlyMQTTClientPreservesPreGCodeDeltasWithZeroPublishes(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.PrinterConfig{
+		Enabled:    true,
+		Host:       "192.168.1.50",
+		Port:       8883,
+		Serial:     "0309DA000000001",
+		AccessCode: "12345678",
+	}
+
+	gotRunning := make(chan protocol.PrinterState, 1)
+	var fake *fakeMQTTClient
+
+	client := NewClient(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), func(st protocol.PrinterState) {
+		if st.GCodeState == "RUNNING" {
+			select {
+			case gotRunning <- st:
+			default:
+			}
+		}
+	})
+	client.newMQTTClient = func(opts *mqtt.ClientOptions) mqtt.Client {
+		fake = newFakeMQTTClient(opts)
+		fake.subscribeHook = func(_ int, topic string, cb mqtt.MessageHandler) mqtt.Token {
+			go func() {
+				cb(fake, fakeMessage{
+					topic:   topic,
+					payload: []byte(`{"print":{"subtask_name":"readonly_plate.3mf","layer_num":5,"total_layer_num":50,"mc_percent":10}}`),
+				})
+				cb(fake, fakeMessage{
+					topic:   topic,
+					payload: []byte(`{"print":{"gcode_state":"RUNNING"}}`),
+				})
+			}()
+			return newDoneToken(nil)
+		}
+		return fake
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		client.Run(ctx)
+	}()
+
+	var st protocol.PrinterState
+	select {
+	case st = <-gotRunning:
+	case <-time.After(2 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("timed out waiting for RUNNING state")
+	}
+
+	cancel()
+	<-done
+
+	fake.mu.Lock()
+	publishes := fake.publishCalls
+	fake.mu.Unlock()
+	if publishes != 0 {
+		t.Fatalf("read-only MQTT invariant violated: Publish called %d times (must never publish pushall)", publishes)
+	}
+	if !st.Connected || st.SubtaskName != "readonly_plate.3mf" || st.LayerNum != 5 || st.TotalLayerNum != 50 || st.ProgressPct != 10 {
+		t.Fatalf("pre-gcode partial deltas lost in read-only Run flow: %+v", st)
+	}
+}

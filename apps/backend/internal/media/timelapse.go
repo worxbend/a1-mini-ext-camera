@@ -129,6 +129,10 @@ func (m *Manager) StartManualTimelapse(_ context.Context, cam store.Camera, req 
 // FinishManualTimelapse finishes (assembles & uploads) or discards the active timelapse for cam.
 func (m *Manager) FinishManualTimelapse(ctx context.Context, cam store.Camera, discard bool) (*store.MediaItem, error) {
 	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, errors.New("media manager is shutting down")
+	}
 	_, ok := m.activeJobs[cam.ID]
 	m.mu.Unlock()
 	if !ok {
@@ -145,12 +149,20 @@ func (m *Manager) FinishManualTimelapse(ctx context.Context, cam store.Camera, d
 func (m *Manager) AbortCameraTimelapse(camID string) {
 	m.mu.Lock()
 	job, ok := m.activeJobs[camID]
+	claimed := false
 	if ok {
 		delete(m.activeJobs, camID)
+		if !m.uploadingFiles[job.framesDir] {
+			m.uploadingFiles[job.framesDir] = true
+			claimed = true
+		}
 	}
 	m.mu.Unlock()
 	if !ok {
 		return
+	}
+	if claimed {
+		defer m.releaseUpload(job.framesDir)
 	}
 	if job.cancel != nil {
 		job.cancel()
@@ -217,7 +229,7 @@ func (m *Manager) HandlePrintEvent(ctx context.Context, ev hub.PrintEvent) {
 		if mode == "interval" {
 			return
 		}
-		m.captureTimelapseTick(ctx, cam, ev.State.LayerNum)
+		m.captureTimelapseTick(ctx, cam, ev.State.SubtaskName, ev.State.LayerNum)
 
 	case hub.PrintFinished, hub.PrintFailed:
 		if !hasActive || existingManual {
@@ -250,7 +262,25 @@ func clampOutputFPS(fps int) int {
 func (m *Manager) startTimelapseJob(cam store.Camera, subtask, triggerMode string, intervalSec, outputFPS int, manual bool, rejectIfActive bool) (*timelapseJob, error) {
 	jobID := uuid.NewString()
 	framesDir := filepath.Join(m.stagingDir, "timelapses", jobID)
+
+	// Reserve framesDir under m.mu BEFORE touching disk so ReconcileOrphanedTimelapses cannot
+	// race with directory creation, and reject immediately on shutdown or conflict.
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, errors.New("media manager is shutting down")
+	}
+	if old, exists := m.activeJobs[cam.ID]; exists {
+		if rejectIfActive || (!manual && old.manual) {
+			m.mu.Unlock()
+			return nil, ErrTimelapseAlreadyActive
+		}
+	}
+	m.uploadingFiles[framesDir] = true
+	m.mu.Unlock()
+
 	if err := os.MkdirAll(framesDir, 0o750); err != nil {
+		m.releaseUpload(framesDir)
 		m.logger.Error("create timelapse staging dir failed", "error", err)
 		return nil, err
 	}
@@ -284,6 +314,7 @@ func (m *Manager) startTimelapseJob(cam store.Camera, subtask, triggerMode strin
 	}
 	if err := writeJSONAtomic(filepath.Join(framesDir, "meta.json"), meta); err != nil {
 		_ = os.RemoveAll(framesDir)
+		m.releaseUpload(framesDir)
 		m.logger.Error("write timelapse meta.json failed", "error", err)
 		return nil, err
 	}
@@ -301,23 +332,37 @@ func (m *Manager) startTimelapseJob(cam store.Camera, subtask, triggerMode strin
 	}
 
 	var superseded *timelapseJob
+	claimedSuperseded := false
 	var tickCtx context.Context
 	startTicker := false
 
 	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		_ = os.RemoveAll(framesDir)
+		m.releaseUpload(framesDir)
+		return nil, errors.New("media manager is shutting down")
+	}
 	if old, exists := m.activeJobs[cam.ID]; exists {
-		if rejectIfActive {
+		if rejectIfActive || (!manual && old.manual) {
 			m.mu.Unlock()
 			_ = os.RemoveAll(framesDir)
+			m.releaseUpload(framesDir)
 			return nil, ErrTimelapseAlreadyActive
 		}
 		superseded = old
+		if !m.uploadingFiles[old.framesDir] {
+			m.uploadingFiles[old.framesDir] = true
+			claimedSuperseded = true
+		}
 	}
-	if (triggerMode == "interval" || triggerMode == "both") && !m.shuttingDown {
+	if triggerMode == "interval" || triggerMode == "both" {
 		tickCtx, job.cancel = context.WithCancel(m.workCtx)
 		m.wg.Add(1)
 		startTicker = true
 	}
+	// Atomically clear the creation reservation and publish the active job under the same lock.
+	delete(m.uploadingFiles, framesDir)
 	m.activeJobs[cam.ID] = job
 	status := job.statusSnapshot()
 	m.mu.Unlock()
@@ -329,6 +374,9 @@ func (m *Manager) startTimelapseJob(cam store.Camera, subtask, triggerMode strin
 		superseded.writeMu.Lock()
 		_ = os.RemoveAll(superseded.framesDir)
 		superseded.writeMu.Unlock()
+		if claimedSuperseded {
+			m.releaseUpload(superseded.framesDir)
+		}
 	}
 
 	if startTicker {
@@ -376,7 +424,7 @@ func (m *Manager) runTimelapseIntervalTicker(ctx context.Context, job *timelapse
 	}
 }
 
-func (m *Manager) captureTimelapseTick(ctx context.Context, cam store.Camera, layerNum int) {
+func (m *Manager) captureTimelapseTick(ctx context.Context, cam store.Camera, subtask string, layerNum int) {
 	m.mu.Lock()
 	job, ok := m.activeJobs[cam.ID]
 	m.mu.Unlock()
@@ -384,7 +432,7 @@ func (m *Manager) captureTimelapseTick(ctx context.Context, cam store.Camera, la
 		var err error
 		job, err = m.startTimelapseJob(
 			cam,
-			"",
+			subtask,
 			cam.TimelapseConfig.TriggerMode,
 			cam.TimelapseConfig.IntervalSec,
 			cam.TimelapseConfig.OutputFPS,
@@ -529,17 +577,17 @@ func (m *Manager) finishTimelapseJobAsync(cam store.Camera, outcome string) {
 
 func (m *Manager) finishTimelapseJob(ctx context.Context, cam store.Camera, outcome string) (*store.MediaItem, error) {
 	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, errors.New("media manager is shutting down")
+	}
 	job, ok := m.activeJobs[cam.ID]
 	if !ok {
 		m.mu.Unlock()
 		return nil, nil
 	}
 	delete(m.activeJobs, cam.ID)
-	tracked := false
-	if !m.shuttingDown {
-		m.wg.Add(1)
-		tracked = true
-	}
+	m.wg.Add(1)
 	claimed := false
 	if !m.uploadingFiles[job.framesDir] {
 		m.uploadingFiles[job.framesDir] = true
@@ -547,9 +595,7 @@ func (m *Manager) finishTimelapseJob(ctx context.Context, cam store.Camera, outc
 	}
 	m.mu.Unlock()
 
-	if tracked {
-		defer m.wg.Done()
-	}
+	defer m.wg.Done()
 	if claimed {
 		defer m.releaseUpload(job.framesDir)
 	}
@@ -581,7 +627,9 @@ func (m *Manager) finishTimelapseJob(ctx context.Context, cam store.Camera, outc
 		return nil, nil
 	}
 
-	return m.assembleAndStoreTimelapse(ctx, cam, framesDir, title, outcome, frameCount, fps)
+	workCtx, cancelWork := m.bindWorkContext(ctx)
+	defer cancelWork()
+	return m.assembleAndStoreTimelapse(workCtx, cam, framesDir, title, outcome, frameCount, fps)
 }
 
 func (m *Manager) assembleAndStoreTimelapse(

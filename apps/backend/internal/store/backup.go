@@ -222,26 +222,64 @@ func verifySQLiteFile(path string) error {
 	if err != nil {
 		return fmt.Errorf("pragma integrity_check: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
-
 	var results []string
 	for rows.Next() {
 		var line string
 		if err := rows.Scan(&line); err != nil {
+			_ = rows.Close()
 			return err
 		}
 		results = append(results, line)
 	}
 	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
 		return err
 	}
 	if len(results) != 1 || results[0] != "ok" {
 		return fmt.Errorf("sqlite integrity_check failed: %s", strings.Join(results, "; "))
 	}
 
+	fkRows, err := db.Query(`PRAGMA foreign_key_check`)
+	if err != nil {
+		return fmt.Errorf("pragma foreign_key_check: %w", err)
+	}
+	var fkViolations []string
+	for fkRows.Next() {
+		var table, parent sql.NullString
+		var rowID, fkID sql.NullInt64
+		if err := fkRows.Scan(&table, &rowID, &parent, &fkID); err != nil {
+			_ = fkRows.Close()
+			return err
+		}
+		fkViolations = append(fkViolations, fmt.Sprintf("%s(rowid=%d)->%s(fk=%d)", table.String, rowID.Int64, parent.String, fkID.Int64))
+	}
+	if err := fkRows.Err(); err != nil {
+		_ = fkRows.Close()
+		return err
+	}
+	if err := fkRows.Close(); err != nil {
+		return err
+	}
+	if len(fkViolations) > 0 {
+		return fmt.Errorf("sqlite foreign_key_check failed: %s", strings.Join(fkViolations, "; "))
+	}
+
 	var migrationsTable string
 	if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'`).Scan(&migrationsTable); err != nil {
 		return fmt.Errorf("missing schema_migrations table: %w", err)
+	}
+	var initMigration string
+	if err := db.QueryRow(`SELECT version FROM schema_migrations WHERE version = '001_init.sql'`).Scan(&initMigration); err != nil {
+		return fmt.Errorf("missing required migration 001_init.sql: %w", err)
+	}
+	for _, tableName := range []string{"users", "sessions", "cameras", "media_items", "alert_channels", "alert_events"} {
+		var found string
+		if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, tableName).Scan(&found); err != nil {
+			return fmt.Errorf("missing required table %q: %w", tableName, err)
+		}
 	}
 	return nil
 }

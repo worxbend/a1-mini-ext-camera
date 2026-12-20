@@ -20,6 +20,7 @@ rtspAddress: :8554
 rtspTransports: [tcp]
 
 rtmp: no
+moq: no
 
 # AES-encrypted SRT ingest from Pi Zero 2 W (expose 8890/udp in OCI VCN + host firewall)
 # Passphrase injected via MTX_PATHDEFAULTS_SRTPUBLISHPASSPHRASE from .env
@@ -34,10 +35,12 @@ webrtcLocalTCPAddress: :8189
 webrtcIPsFromInterfaces: no
 # Populated at runtime via MTX_WEBRTCADDITIONALHOSTS=${A1CAM_DOMAIN}
 webrtcAdditionalHosts: []
+webrtcAllowOrigins: []
 
 # Universal fallback playback via Low-Latency HLS (proxied over HTTPS :443 by Caddy)
 hls: yes
 hlsAddress: :8888
+hlsAllowOrigins: []
 hlsVariant: lowLatency
 hlsSegmentCount: 7
 hlsSegmentDuration: 1s

@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -424,7 +425,7 @@ func TestHubSyncCameraConfigSweepExpiredViewersAndBrowserSubscribe(t *testing.T)
 	h := New(tm, "cam.example.com:8890", "", 30*time.Millisecond, time.Second, newTestLogger())
 	defer h.Close()
 
-	ch, unsub := h.SubscribeBrowser()
+	ch, unsub := h.SubscribeBrowser("user-1", "sess-1")
 	defer unsub()
 
 	cam := testCamera("cam-1", protocol.StreamModeOnDemand)
@@ -594,24 +595,43 @@ func TestHubIdleTimerVsAcquireViewerRaceAndStoppingWake(t *testing.T) {
 		t.Fatalf("expected StreamStatusStopping while idleTimer runs, got %s", rt.Stream)
 	}
 
-	// Concurrent viewer arrives while status is Stopping -> must wake and send a fresh start_stream.
-	if _, online, err := h.AcquireViewer(cam, "v2", time.Minute); err != nil || !online {
-		t.Fatalf("AcquireViewer v2 during stopping: online=%v err=%v", online, err)
-	}
+	// Concurrent viewer arrives while status is Stopping -> must wake and send a fresh start_stream
+	// strictly AFTER stop_stream (never letting stop_stream arrive after the waking start_stream).
+	wakeDone := make(chan error, 1)
+	go func() {
+		_, online, err := h.AcquireViewer(cam, "v2", time.Minute)
+		if err != nil {
+			wakeDone <- err
+			return
+		}
+		if !online {
+			wakeDone <- errors.New("expected online=true")
+			return
+		}
+		wakeDone <- nil
+	}()
+
+	waitUntil(t, time.Second, func() bool {
+		return h.Runtime(cam.ID).Stream == protocol.StreamStatusStarting
+	}, "expected StreamStatusStarting while AcquireViewer waits on cmdMu")
+
 	close(releaseStop)
+	if err := <-wakeDone; err != nil {
+		t.Fatalf("AcquireViewer v2 during stopping: %v", err)
+	}
 
 	if rt := h.Runtime(cam.ID); rt.Stream != protocol.StreamStatusStarting {
 		t.Fatalf("expected StreamStatusStarting after AcquireViewer during Stopping, got %s", rt.Stream)
 	}
 	waitUntil(t, 500*time.Millisecond, func() bool {
-		var starts int
-		for _, typ := range edge.types() {
-			if typ == protocol.TypeStartStream {
-				starts++
-			}
-		}
-		return starts == 2
-	}, "expected second start_stream when viewer arrived during Stopping")
+		types := edge.types()
+		return len(types) == 3
+	}, "expected [start_stream, stop_stream, start_stream]")
+
+	types := edge.types()
+	if len(types) != 3 || types[0] != protocol.TypeStartStream || types[1] != protocol.TypeStopStream || types[2] != protocol.TypeStartStream {
+		t.Fatalf("stop_stream delivered out of order relative to waking start_stream: %v", types)
+	}
 }
 
 func TestHubStaleTimerReplacement(t *testing.T) {
@@ -702,15 +722,28 @@ func TestHubSupersededSessionRollbackFencing(t *testing.T) {
 		t.Fatal("timed out waiting for edge1 StartStream")
 	}
 
-	// Supersede edge1 with healthy edge2 and mark edge2 Live.
+	// Supersede edge1 with healthy edge2 while edge1 is still blocked in Send.
 	edge2 := &fakeEdgeSender{}
-	sess2 := h.RegisterEdge(cam, edge2)
-	liveEnv, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{Status: protocol.StreamStatusLive})
-	h.HandleEdgeEnvelope(cam.ID, sess2, liveEnv)
+	sess2Ch := make(chan string, 1)
+	go func() {
+		sess2Ch <- h.RegisterEdge(cam, edge2)
+	}()
 
-	// Now let edge1's Send return an error -> rollback MUST NOT touch edge2's Live state or schedule retries.
+	waitUntil(t, time.Second, func() bool {
+		return edge1.closed.Load()
+	}, "expected edge1 to be closed when edge2 supersedes it")
+
+	// Let edge1's Send return an error -> rollback MUST NOT touch edge2's Starting/Live state or schedule retries.
 	close(allowFail)
 	<-regDone
+	sess2 := <-sess2Ch
+
+	if rt := h.Runtime(cam.ID); rt.Stream != protocol.StreamStatusStarting || rt.StreamError != "" {
+		t.Fatalf("superseded edge1 rollback clobbered edge2 Starting state: %+v", rt)
+	}
+
+	liveEnv, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{Status: protocol.StreamStatusLive})
+	h.HandleEdgeEnvelope(cam.ID, sess2, liveEnv)
 	time.Sleep(60 * time.Millisecond)
 
 	rt := h.Runtime(cam.ID)
@@ -806,7 +839,7 @@ func TestHubTokenRefreshIdleWakeWithoutErrorOrBackoff(t *testing.T) {
 	h.SetRetryBackoff(5*time.Second, 30*time.Second) // long backoff proves no retry delay was used
 	defer h.Close()
 
-	ch, unsub := h.SubscribeBrowser()
+	ch, unsub := h.SubscribeBrowser("user-1", "sess-1")
 	defer unsub()
 
 	cam := testCamera("cam-refresh", protocol.StreamModeAlwaysOn)
@@ -920,5 +953,344 @@ func TestHubSyncCameraConfigLiveIdleMetadataAndOffline(t *testing.T) {
 	_ = envs[len(envs)-1].DecodePayload(&startCmd)
 	if startCmd.Controls.RotationDeg != 180 || startCmd.PublishToken == "" {
 		t.Fatalf("unexpected start_stream command after live controls change: %+v", startCmd)
+	}
+}
+
+func TestHubConcurrentSyncCameraConfigAndStartStreamOrdering(t *testing.T) {
+	t.Parallel()
+
+	tm := auth.NewTokenManager("internal")
+	h := New(tm, "cam.example.com:8890", "", time.Second, time.Second, newTestLogger())
+	defer h.Close()
+
+	cam := testCamera("cam-order", protocol.StreamModeOnDemand)
+	updateEntered := make(chan struct{}, 1)
+	releaseUpdate := make(chan struct{})
+	edge := &hookEdgeSender{
+		onSend: func(env protocol.Envelope) error {
+			if env.Type == protocol.TypeUpdateControls {
+				select {
+				case updateEntered <- struct{}{}:
+				default:
+				}
+				<-releaseUpdate
+			}
+			return nil
+		},
+	}
+	h.RegisterEdge(cam, edge)
+
+	// Trigger update_controls while idle; it blocks in Send while holding cmdMu.
+	cam1 := cam
+	cam1.Controls.EV = 0.5
+	syncDone := make(chan error, 1)
+	go func() {
+		syncDone <- h.SyncCameraConfig(cam1)
+	}()
+	select {
+	case <-updateEntered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for update_controls to enter Send")
+	}
+
+	// Concurrent StartStream with newer controls must wait for cmdMu and deliver AFTER update_controls.
+	cam2 := cam1
+	cam2.Controls.EV = 1.0
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- h.StartStream(cam2)
+	}()
+	waitUntil(t, time.Second, func() bool {
+		return h.Runtime(cam.ID).Stream == protocol.StreamStatusStarting
+	}, "expected Starting state while StartStream waits on cmdMu")
+
+	close(releaseUpdate)
+	if err := <-syncDone; err != nil {
+		t.Fatalf("SyncCameraConfig: %v", err)
+	}
+	if err := <-startDone; err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+
+	types := edge.types()
+	if len(types) != 2 || types[0] != protocol.TypeUpdateControls || types[1] != protocol.TypeStartStream {
+		t.Fatalf("expected [update_controls, start_stream], got %v", types)
+	}
+}
+
+func TestHubSetRecordingWakeNoAllocAndSyncRecoveryFromErrorStopping(t *testing.T) {
+	t.Parallel()
+
+	tm := auth.NewTokenManager("internal")
+	h := New(tm, "cam.example.com:8890", "", time.Second, time.Second, newTestLogger())
+	defer h.Close()
+
+	// SetRecording(false) on unknown camera must NOT allocate cameraState.
+	h.SetRecording("cam-unknown", false)
+	h.mu.RLock()
+	_, allocated := h.cameras["cam-unknown"]
+	h.mu.RUnlock()
+	if allocated {
+		t.Fatal("SetRecording(false) must not allocate cameraState for unknown camera")
+	}
+
+	// SetRecording(true) wakes Idle, Error, and Stopping streams.
+	cam := testCamera("cam-rec-wake", protocol.StreamModeOnDemand)
+	edge := &fakeEdgeSender{}
+	sessID := h.RegisterEdge(cam, edge)
+
+	// 1. Wake from Idle.
+	h.SetRecording(cam.ID, true)
+	if types := edge.types(); len(types) != 1 || types[0] != protocol.TypeStartStream {
+		t.Fatalf("expected SetRecording(true) to wake Idle stream, got %v", types)
+	}
+
+	// 2. Transition to Error, clear recording, then SetRecording(true) wakes Error.
+	h.SetRecording(cam.ID, false)
+	errEnv, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{
+		Status: protocol.StreamStatusError, Detail: "encoder error",
+	})
+	h.HandleEdgeEnvelope(cam.ID, sessID, errEnv)
+	h.SetRecording(cam.ID, true)
+	if types := edge.types(); len(types) != 2 || types[1] != protocol.TypeStartStream {
+		t.Fatalf("expected SetRecording(true) to wake Error stream, got %v", types)
+	}
+
+	// 3. SyncCameraConfig recovers demanded stream from Error and Stopping immediately.
+	h.HandleEdgeEnvelope(cam.ID, sessID, errEnv) // recording is still true -> demanded
+	cam.Controls.EV = -0.5
+	if err := h.SyncCameraConfig(cam); err != nil {
+		t.Fatalf("SyncCameraConfig from Error: %v", err)
+	}
+	if types := edge.types(); len(types) != 3 || types[2] != protocol.TypeStartStream {
+		t.Fatalf("expected SyncCameraConfig to recover demanded Error stream, got %v", types)
+	}
+
+	// Force Stopping while still demanded, then SyncCameraConfig with changed controls -> immediate wake.
+	h.mu.Lock()
+	h.cameras[cam.ID].status = protocol.StreamStatusStopping
+	h.mu.Unlock()
+	cam.Controls.EV = 0.25
+	if err := h.SyncCameraConfig(cam); err != nil {
+		t.Fatalf("SyncCameraConfig from Stopping: %v", err)
+	}
+	if types := edge.types(); len(types) != 4 || types[3] != protocol.TypeStartStream {
+		t.Fatalf("expected SyncCameraConfig to recover demanded Stopping stream, got %v", types)
+	}
+
+	// SetRecording on closed Hub returns early without panicking or allocating.
+	h.Close()
+	h.SetRecording("cam-after-close", true)
+	h.mu.RLock()
+	_, allocClosed := h.cameras["cam-after-close"]
+	h.mu.RUnlock()
+	if allocClosed {
+		t.Fatal("SetRecording on closed Hub must return early without allocating")
+	}
+}
+
+func TestHubStopStreamSendCommandAndRunMaintenance(t *testing.T) {
+	t.Parallel()
+
+	tm := auth.NewTokenManager("internal")
+	h := New(tm, "cam.example.com:8890", "", time.Second, time.Second, newTestLogger())
+	defer h.Close()
+
+	// Offline StopStream and SendCommand return errors.
+	if err := h.StopStream("missing"); err == nil {
+		t.Fatal("expected error from StopStream on offline camera")
+	}
+	if err := h.SendCommand("missing", protocol.TypeStopStream, nil); err == nil {
+		t.Fatal("expected error from SendCommand on offline camera")
+	}
+
+	cam := testCamera("cam-ops", protocol.StreamModeOnDemand)
+	edge := &fakeEdgeSender{}
+	sessID := h.RegisterEdge(cam, edge)
+
+	if err := h.StartStream(cam); err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+	liveEnv, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{Status: protocol.StreamStatusLive})
+	h.HandleEdgeEnvelope(cam.ID, sessID, liveEnv)
+
+	// StopStream transitions active stream to Stopping and sends stop_stream.
+	if err := h.StopStream(cam.ID); err != nil {
+		t.Fatalf("StopStream: %v", err)
+	}
+	if rt := h.Runtime(cam.ID); rt.Stream != protocol.StreamStatusStopping {
+		t.Fatalf("expected StreamStatusStopping after StopStream, got %s", rt.Stream)
+	}
+	if types := edge.types(); len(types) != 2 || types[1] != protocol.TypeStopStream {
+		t.Fatalf("expected [start_stream, stop_stream], got %v", types)
+	}
+
+	// SendCommand sends envelope with generated RequestID.
+	if err := h.SendCommand(cam.ID, protocol.TypeUpdateControls, protocol.UpdateControlsCommand{
+		Profile:  cam.Profile,
+		Controls: cam.Controls,
+	}); err != nil {
+		t.Fatalf("SendCommand: %v", err)
+	}
+	envs := edge.envelopes()
+	if len(envs) != 3 || envs[2].Type != protocol.TypeUpdateControls || envs[2].RequestID == "" {
+		t.Fatalf("unexpected SendCommand envelope: %+v", envs)
+	}
+
+	// RunMaintenance exits cleanly on context cancellation.
+	ctx, cancel := context.WithCancel(context.Background())
+	maintDone := make(chan struct{})
+	go func() {
+		defer close(maintDone)
+		h.RunMaintenance(ctx)
+	}()
+	cancel()
+	select {
+	case <-maintDone:
+	case <-time.After(time.Second):
+		t.Fatal("RunMaintenance did not exit promptly after context cancel")
+	}
+}
+
+func TestHubEdgeEventValidationTeardownIdleAndStartErrorTransition(t *testing.T) {
+	t.Parallel()
+
+	tm := auth.NewTokenManager("internal")
+	h := New(tm, "cam.example.com:8890", "", time.Second, time.Second, newTestLogger())
+	h.SetRetryBackoff(20*time.Millisecond, 60*time.Millisecond)
+	defer h.Close()
+
+	var frameResultCalls atomic.Int32
+	h.SetHooks(Hooks{
+		OnFrameResult: func(_ store.Camera, _ string, _ protocol.FrameResultPayload) {
+			frameResultCalls.Add(1)
+		},
+	})
+
+	cam := testCamera("cam-val", protocol.StreamModeAlwaysOn)
+	edge := &fakeEdgeSender{}
+	sessID := h.RegisterEdge(cam, edge)
+
+	// Initial always_on StartStream put camera in Starting with awaitingStartAck=true.
+	envs := edge.envelopes()
+	if len(envs) != 1 || envs[0].RequestID == "" {
+		t.Fatalf("expected initial start_stream with request_id, got %+v", envs)
+	}
+	startReqID := envs[0].RequestID
+
+	// 1. Invalid StreamStateEvent (unknown status or null byte) must be dropped without mutating state.
+	badState1, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{Status: "bogus"})
+	badState2, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{Status: protocol.StreamStatusError, Detail: "bad\x00detail"})
+	h.HandleEdgeEnvelope(cam.ID, sessID, badState1)
+	h.HandleEdgeEnvelope(cam.ID, sessID, badState2)
+	if rt := h.Runtime(cam.ID); rt.Stream != protocol.StreamStatusStarting {
+		t.Fatalf("invalid StreamStateEvent mutated state: %+v", rt)
+	}
+
+	// 2. Invalid FrameResultPayload (unknown status or null byte) must be dropped without invoking OnFrameResult.
+	badFrame1, _ := protocol.NewEnvelope(protocol.TypeFrameResult, "req-1", protocol.FrameResultPayload{Status: "bogus"})
+	badFrame2, _ := protocol.NewEnvelope(protocol.TypeFrameResult, "req-2", protocol.FrameResultPayload{Status: protocol.FrameResultError, Detail: "bad\x00"})
+	h.HandleEdgeEnvelope(cam.ID, sessID, badFrame1)
+	h.HandleEdgeEnvelope(cam.ID, sessID, badFrame2)
+	if frameResultCalls.Load() != 0 {
+		t.Fatalf("expected invalid FrameResultPayload to be dropped, calls=%d", frameResultCalls.Load())
+	}
+
+	// 3. Bare Idle("") from superseded pipeline teardown must be ignored while Starting + awaitingStartAck + demanded.
+	teardownIdle, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{Status: protocol.StreamStatusIdle, Detail: ""})
+	h.HandleEdgeEnvelope(cam.ID, sessID, teardownIdle)
+	if rt := h.Runtime(cam.ID); rt.Stream != protocol.StreamStatusStarting {
+		t.Fatalf("bare teardown Idle should be ignored while Starting & awaitingStartAck, got %+v", rt)
+	}
+
+	// 4. Non-matching TypeError must NOT mutate Starting state.
+	otherErr, _ := protocol.NewEnvelope(protocol.TypeError, "unrelated-req", protocol.ErrorPayload{Code: "other", Message: "ignore me"})
+	h.HandleEdgeEnvelope(cam.ID, sessID, otherErr)
+	if rt := h.Runtime(cam.ID); rt.Stream != protocol.StreamStatusStarting {
+		t.Fatalf("unrelated TypeError mutated Starting state: %+v", rt)
+	}
+
+	// 5. Matching TypeError (env.RequestID == startRequestID) transitions Starting -> Error and schedules retry.
+	matchErr, _ := protocol.NewEnvelope(protocol.TypeError, startReqID, protocol.ErrorPayload{Code: "start_failed", Message: "srt handshake failed"})
+	h.HandleEdgeEnvelope(cam.ID, sessID, matchErr)
+	if rt := h.Runtime(cam.ID); rt.Stream != protocol.StreamStatusError || rt.StreamError != "srt handshake failed" {
+		t.Fatalf("matching TypeError did not transition to Error: %+v", rt)
+	}
+	waitUntil(t, 500*time.Millisecond, func() bool {
+		return len(edge.envelopes()) >= 2
+	}, "expected retry start_stream after matching TypeError")
+}
+
+func TestHubMQTTReconnectDeltaPrintTracking(t *testing.T) {
+	t.Parallel()
+
+	tm := auth.NewTokenManager("internal")
+	h := New(tm, "cam.example.com:8890", "", time.Second, time.Second, newTestLogger())
+
+	var mu sync.Mutex
+	var events []PrintEventKind
+	h.SetHooks(Hooks{
+		OnPrintEvent: func(ev PrintEvent) {
+			mu.Lock()
+			events = append(events, ev.Kind)
+			mu.Unlock()
+		},
+	})
+
+	cam := testCamera("cam-mqtt", protocol.StreamModeOnDemand)
+	sessID := h.RegisterEdge(cam, &fakeEdgeSender{})
+	sendState := func(st protocol.PrinterState) {
+		env, _ := protocol.NewEnvelope(protocol.TypePrinterState, "", st)
+		h.HandleEdgeEnvelope(cam.ID, sessID, env)
+	}
+
+	// Active print starts cleanly.
+	sendState(protocol.PrinterState{Connected: true, GCodeState: "IDLE"})
+	sendState(protocol.PrinterState{Connected: true, GCodeState: "RUNNING", SubtaskName: "benchy.3mf", LayerNum: 10})
+
+	// MQTT disconnects -> UI sees disconnected, lastKnownPrinter preserved.
+	sendState(protocol.PrinterState{Connected: false, GCodeState: ""})
+	if rt := h.Runtime(cam.ID); rt.Printer == nil || rt.Printer.Connected {
+		t.Fatalf("expected UI printer state Connected=false, got %+v", rt.Printer)
+	}
+
+	// Reconnects with temp-only delta (empty GCodeState) -> UI updates temps, no print events fired.
+	sendState(protocol.PrinterState{Connected: true, GCodeState: "", NozzleTempC: 215.5})
+	if rt := h.Runtime(cam.ID); rt.Printer == nil || !rt.Printer.Connected || rt.Printer.NozzleTempC != 215.5 {
+		t.Fatalf("expected UI printer state updated with temp-only delta, got %+v", rt.Printer)
+	}
+
+	// Follow-up RUNNING for same print -> must NOT emit spurious PrintStarted (only LayerAdvanced for layer 11).
+	sendState(protocol.PrinterState{Connected: true, GCodeState: "RUNNING", SubtaskName: "benchy.3mf", LayerNum: 11})
+
+	// Another disconnect + temp-only delta, then FINISH -> MUST emit PrintFinished!
+	sendState(protocol.PrinterState{Connected: false, GCodeState: ""})
+	sendState(protocol.PrinterState{Connected: true, GCodeState: "", BedTempC: 60.0})
+	sendState(protocol.PrinterState{Connected: true, GCodeState: "FINISH", SubtaskName: "benchy.3mf", LayerNum: 50})
+
+	// Start a second print, disconnect + temp-only delta, then FAILED -> MUST emit PrintFailed!
+	sendState(protocol.PrinterState{Connected: true, GCodeState: "RUNNING", SubtaskName: "part2.3mf", LayerNum: 1})
+	sendState(protocol.PrinterState{Connected: false, GCodeState: ""})
+	sendState(protocol.PrinterState{Connected: true, GCodeState: "", NozzleTempC: 180.0})
+	sendState(protocol.PrinterState{Connected: true, GCodeState: "FAILED", SubtaskName: "part2.3mf", LayerNum: 3})
+
+	h.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []PrintEventKind{
+		PrintStarted, LayerAdvanced, // initial RUNNING layer 10
+		LayerAdvanced,               // reconnect resume RUNNING layer 11 (NO spurious PrintStarted!)
+		PrintFinished,               // disconnect + temp-only -> FINISH
+		PrintStarted,                // part2.3mf RUNNING layer 1 (prev FINISH had layer 50)
+		PrintFailed,                 // disconnect + temp-only -> FAILED
+	}
+	if len(events) != len(want) {
+		t.Fatalf("events=%v, want %v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Fatalf("events[%d]=%s, want %s (full=%v)", i, events[i], want[i], events)
+		}
 	}
 }

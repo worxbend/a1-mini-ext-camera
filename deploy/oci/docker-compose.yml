@@ -29,6 +29,7 @@ services:
       context: ../..
       dockerfile: deploy/oci/Dockerfile.backend
     restart: unless-stopped
+    stop_grace_period: 25s
     security_opt:
       - no-new-privileges:true
     environment:

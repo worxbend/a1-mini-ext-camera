@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"math"
 	"os"
 	"os/exec"
 	"strconv"
@@ -108,7 +109,7 @@ func readThermalZoneC(path string) float64 {
 		return 0
 	}
 	milli, err := strconv.ParseFloat(strings.TrimSpace(string(b)), 64)
-	if err != nil {
+	if err != nil || math.IsNaN(milli) || math.IsInf(milli, 0) {
 		return 0
 	}
 	return milli / 1000.0
@@ -124,7 +125,7 @@ func readLoad1m(path string) float64 {
 		return 0
 	}
 	v, err := strconv.ParseFloat(fields[0], 64)
-	if err != nil {
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 		return 0
 	}
 	return v
@@ -140,7 +141,7 @@ func readUptimeSec(path string) int64 {
 		return 0
 	}
 	v, err := strconv.ParseFloat(fields[0], 64)
-	if err != nil {
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
 		return 0
 	}
 	return int64(v)

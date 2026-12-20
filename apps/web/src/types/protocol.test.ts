@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  ALERT_RULE_THRESHOLD_BOUNDS,
+  alertRuleThresholdBounds,
   controlsDisplayRotationDeg,
   displayRotationDeg,
   hardwareRotationDeg,
   parseMediaMeta,
+  type AlertRuleKey,
   type MediaMeta,
 } from "./protocol";
 
@@ -98,5 +101,29 @@ describe("displayRotationDeg", () => {
     expect(displayRotationDeg({ meta_json: JSON.stringify({ display_rotation_deg: 180 }) })).toBe(0);
     expect(displayRotationDeg({ display_rotation_deg: 90 })).toBe(90);
     expect(displayRotationDeg({ display_rotation_deg: 180 as unknown as MediaMeta["display_rotation_deg"] })).toBe(0);
+  });
+});
+
+describe("alertRuleThresholdBounds", () => {
+  it("matches pkg/protocol/api.go bounds for threshold rules and returns undefined for non-threshold rules", () => {
+    expect(ALERT_RULE_THRESHOLD_BOUNDS).toEqual({
+      quota_warn: { min: 1, max: 100 },
+      pi_overheat: { min: 40, max: 100 },
+    });
+    expect(alertRuleThresholdBounds("quota_warn")).toEqual({ min: 1, max: 100 });
+    expect(alertRuleThresholdBounds("pi_overheat")).toEqual({ min: 40, max: 100 });
+
+    const nonThresholdRules: AlertRuleKey[] = [
+      "print_started",
+      "print_finished",
+      "print_failed",
+      "pi_throttled",
+      "camera_online",
+      "camera_offline",
+    ];
+    for (const key of nonThresholdRules) {
+      expect(alertRuleThresholdBounds(key)).toBeUndefined();
+    }
+    expect(alertRuleThresholdBounds("toString" as AlertRuleKey)).toBeUndefined();
   });
 });

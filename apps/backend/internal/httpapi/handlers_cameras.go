@@ -172,8 +172,8 @@ func (s *Server) handlePatchCamera(w http.ResponseWriter, r *http.Request) {
 		cam.Name = name
 	}
 	if req.Mode != nil {
-		if *req.Mode != protocol.StreamModeOnDemand && *req.Mode != protocol.StreamModeAlwaysOn {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid mode"})
+		if err := req.Mode.Validate(); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
 		cam.Mode = *req.Mode
@@ -233,6 +233,12 @@ func (s *Server) handleDeleteCamera(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "delete camera failed"})
 		return
+	}
+
+	// Evict any edge session or token that raced with Object Storage cleanup before DB deletion committed.
+	s.deps.Hub.RemoveCamera(id)
+	if s.deps.Tokens != nil {
+		s.deps.Tokens.RevokeCamera(id)
 	}
 
 	// Sweep any residual objects inserted concurrently between DeleteCameraMedia and atomic DB delete.
@@ -354,51 +360,30 @@ func (s *Server) handleCameraControls(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req struct {
-		Preset          string                    `json:"preset"`
-		Profile         *protocol.StreamProfile   `json:"profile"`
-		Controls        *protocol.CameraControls  `json:"controls"`
-		Mode            *protocol.StreamMode      `json:"mode"`
-		TimelapseConfig *protocol.TimelapseConfig `json:"timelapse_config"`
-	}
+	var req protocol.UpdateCameraControlsRequest
 	if !decodeJSON(w, r, &req, 32<<10) {
+		return
+	}
+	if err := req.Validate(); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 
 	if req.Preset != "" {
-		p, ok := protocol.PresetProfile(req.Preset)
-		if !ok {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown preset"})
-			return
+		if p, ok := protocol.PresetProfile(req.Preset); ok {
+			cam.Profile = p
 		}
-		cam.Profile = p
 	}
 	if req.Profile != nil {
-		if err := req.Profile.Validate(); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
 		cam.Profile = *req.Profile
 	}
 	if req.Controls != nil {
-		if err := req.Controls.Validate(); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
 		cam.Controls = req.Controls.Normalize()
 	}
 	if req.Mode != nil {
-		if *req.Mode != protocol.StreamModeOnDemand && *req.Mode != protocol.StreamModeAlwaysOn {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid stream mode"})
-			return
-		}
 		cam.Mode = *req.Mode
 	}
 	if req.TimelapseConfig != nil {
-		if err := req.TimelapseConfig.Validate(); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
 		cam.TimelapseConfig = req.TimelapseConfig.Normalize()
 	}
 
@@ -441,13 +426,28 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 
 	item, err := s.deps.Media.CaptureSnapshot(r.Context(), cam)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		s.deps.Logger.Warn("capture snapshot failed", "camera", cam.Slug, "error", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": sanitizeSnapshotError(err)})
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"item":     item,
 		"file_url": fmt.Sprintf("/api/v1/media/%s/file", item.ID),
 	})
+}
+
+func sanitizeSnapshotError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "camera is offline") || strings.Contains(msg, "edge agent is offline") {
+		return "camera is offline"
+	}
+	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(msg, "timed out") {
+		return "snapshot capture timed out"
+	}
+	return "snapshot capture failed"
 }
 
 func (s *Server) handleRecordingStart(w http.ResponseWriter, r *http.Request) {
@@ -473,7 +473,8 @@ func (s *Server) setRecording(w http.ResponseWriter, r *http.Request, enabled bo
 	}
 	if s.deps.MediaMTX != nil {
 		if err := s.deps.MediaMTX.SetRecording(r.Context(), cam.StreamPath(), enabled); err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			s.deps.Logger.Warn("mediamtx set recording failed", "camera", cam.Slug, "enabled", enabled, "error", err)
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to update recording state"})
 			return
 		}
 	}

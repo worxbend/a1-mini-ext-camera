@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -92,6 +93,9 @@ func (s *Store) GetUserByUsername(ctx context.Context, username string) (User, e
 
 // UpdateUserPassword atomically updates a user's password hash and revokes all other sessions for that user.
 func (s *Store) UpdateUserPassword(ctx context.Context, userID, newPasswordHash, keepSessionHash string) error {
+	if strings.TrimSpace(newPasswordHash) == "" {
+		return errors.New("newPasswordHash is required")
+	}
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin update password tx: %w", err)
@@ -129,8 +133,14 @@ func (s *Store) UpdateUserPassword(ctx context.Context, userID, newPasswordHash,
 // revokes all existing sessions for userID, and inserts the new rotated session inside a single writer tx.
 // Returns ErrNotFound if userID does not exist, or ErrConflict if expectedPrevHash does not match.
 func (s *Store) RotateUserPassword(ctx context.Context, userID, expectedPrevHash, newPasswordHash, newSessionHash string, newSessionExpiresAt time.Time) error {
+	if strings.TrimSpace(newPasswordHash) == "" {
+		return errors.New("newPasswordHash is required")
+	}
 	if newSessionHash == "" {
 		return errors.New("newSessionHash is required")
+	}
+	if newSessionExpiresAt.IsZero() || !newSessionExpiresAt.After(time.Now().UTC()) {
+		return errors.New("newSessionExpiresAt must be in the future")
 	}
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {

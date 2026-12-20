@@ -16,6 +16,20 @@ var ErrNotFound = errors.New("storage: object not found")
 // ErrRangeNotSatisfiable is returned when a requested byte range cannot be satisfied for the object size.
 var ErrRangeNotSatisfiable = errors.New("storage: range not satisfiable")
 
+// RangeNotSatisfiableError wraps ErrRangeNotSatisfiable with the known TotalSize of the object
+// so HTTP Range proxies can emit an RFC 9110 Content-Range: bytes */<total> header on 416 responses.
+type RangeNotSatisfiableError struct {
+	TotalSize int64
+}
+
+func (e *RangeNotSatisfiableError) Error() string {
+	return fmt.Sprintf("%s (total=%d)", ErrRangeNotSatisfiable.Error(), e.TotalSize)
+}
+
+func (e *RangeNotSatisfiableError) Unwrap() error {
+	return ErrRangeNotSatisfiable
+}
+
 // MediaKind classifies durable objects stored under a camera prefix.
 type MediaKind string
 
@@ -81,8 +95,12 @@ func BuildObjectKey(prefix, cameraSlug string, kind MediaKind, ts time.Time, fil
 	if err != nil {
 		return "", err
 	}
-	name := path.Base(strings.TrimSpace(filename))
-	if name == "" || name == "." || name == "/" {
+	trimmedName := strings.TrimSpace(filename)
+	if strings.Contains(trimmedName, `\`) {
+		return "", fmt.Errorf("invalid filename %q", filename)
+	}
+	name := path.Base(trimmedName)
+	if name == "" || name == "." || name == ".." || name == "/" {
 		return "", fmt.Errorf("invalid filename %q", filename)
 	}
 	utc := ts.UTC()

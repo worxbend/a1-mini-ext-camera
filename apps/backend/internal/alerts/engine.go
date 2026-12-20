@@ -134,6 +134,8 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	}
 }
 
+type netIPLookupFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
+
 func newSSRFSafeHTTPClient() *http.Client {
 	dialer := &net.Dialer{
 		Timeout:   5 * time.Second,
@@ -141,7 +143,7 @@ func newSSRFSafeHTTPClient() *http.Client {
 	}
 	transport := &http.Transport{
 		Proxy:                 nil,
-		DialContext:           ssrfSafeDialContext(dialer),
+		DialContext:           ssrfSafeDialContext(dialer, nil),
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          16,
 		IdleConnTimeout:       60 * time.Second,
@@ -157,7 +159,10 @@ func newSSRFSafeHTTPClient() *http.Client {
 	}
 }
 
-func ssrfSafeDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+func ssrfSafeDialContext(dialer *net.Dialer, lookupNetIP netIPLookupFunc) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if lookupNetIP == nil {
+		lookupNetIP = net.DefaultResolver.LookupNetIP
+	}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -170,7 +175,7 @@ func ssrfSafeDialContext(dialer *net.Dialer) func(ctx context.Context, network, 
 			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 		}
 
-		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		ips, err := lookupNetIP(ctx, "ip", host)
 		if err != nil {
 			return nil, err
 		}
@@ -252,13 +257,26 @@ func validateTelegramBotToken(token string) error {
 	return nil
 }
 
+func decodeStrictJSON(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra struct{}
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("unexpected trailing JSON data")
+	}
+	return nil
+}
+
 // NormalizeAndValidateChannelConfig validates and canonicalizes a channel's JSON config by
 // trimming string fields and re-marshaling the typed config struct.
 func NormalizeAndValidateChannelConfig(kind, cfgJSON string) (string, error) {
 	switch kind {
 	case string(protocol.AlertChannelTelegram):
 		var c TelegramConfig
-		if err := json.Unmarshal([]byte(cfgJSON), &c); err != nil {
+		if err := decodeStrictJSON([]byte(cfgJSON), &c); err != nil {
 			return "", fmt.Errorf("invalid telegram config: %w", err)
 		}
 		c.BotToken = strings.TrimSpace(c.BotToken)
@@ -271,8 +289,12 @@ func NormalizeAndValidateChannelConfig(kind, cfgJSON string) (string, error) {
 			return "", errors.New("telegram requires chat_id")
 		}
 		if c.APIBaseURL != "" {
-			if _, err := validateHTTPURL(c.APIBaseURL); err != nil {
+			u, err := validateHTTPURL(c.APIBaseURL)
+			if err != nil {
 				return "", fmt.Errorf("invalid telegram api_base_url: %w", err)
+			}
+			if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+				return "", errors.New("invalid telegram api_base_url: query and fragment are not allowed")
 			}
 		}
 		b, err := json.Marshal(c)
@@ -283,7 +305,7 @@ func NormalizeAndValidateChannelConfig(kind, cfgJSON string) (string, error) {
 
 	case string(protocol.AlertChannelDiscord):
 		var c DiscordConfig
-		if err := json.Unmarshal([]byte(cfgJSON), &c); err != nil {
+		if err := decodeStrictJSON([]byte(cfgJSON), &c); err != nil {
 			return "", fmt.Errorf("invalid discord config: %w", err)
 		}
 		c.WebhookURL = strings.TrimSpace(c.WebhookURL)
@@ -298,10 +320,13 @@ func NormalizeAndValidateChannelConfig(kind, cfgJSON string) (string, error) {
 
 	case string(protocol.AlertChannelWebhook):
 		var c WebhookConfig
-		if err := json.Unmarshal([]byte(cfgJSON), &c); err != nil {
+		if err := decodeStrictJSON([]byte(cfgJSON), &c); err != nil {
 			return "", fmt.Errorf("invalid webhook config: %w", err)
 		}
 		c.URL = strings.TrimSpace(c.URL)
+		if strings.TrimSpace(c.Secret) == "" {
+			c.Secret = ""
+		}
 		if _, err := validateHTTPURL(c.URL); err != nil {
 			return "", fmt.Errorf("webhook requires a valid url: %w", err)
 		}
@@ -422,7 +447,7 @@ func MergeChannelConfig(kind, existingJSON string, incomingRaw json.RawMessage) 
 			ChatID     *string `json:"chat_id"`
 			APIBaseURL *string `json:"api_base_url"`
 		}
-		if err := json.Unmarshal(trimmed, &inc); err != nil {
+		if err := decodeStrictJSON(trimmed, &inc); err != nil {
 			return "", fmt.Errorf("invalid telegram config: %w", err)
 		}
 		if inc.BotToken != nil && !isSecretSentinel(*inc.BotToken) {
@@ -446,7 +471,7 @@ func MergeChannelConfig(kind, existingJSON string, incomingRaw json.RawMessage) 
 		var inc struct {
 			WebhookURL *string `json:"webhook_url"`
 		}
-		if err := json.Unmarshal(trimmed, &inc); err != nil {
+		if err := decodeStrictJSON(trimmed, &inc); err != nil {
 			return "", fmt.Errorf("invalid discord config: %w", err)
 		}
 		if inc.WebhookURL != nil && !isSecretSentinel(*inc.WebhookURL) {
@@ -466,7 +491,7 @@ func MergeChannelConfig(kind, existingJSON string, incomingRaw json.RawMessage) 
 			Secret      *string `json:"secret"`
 			ClearSecret bool    `json:"clear_secret"`
 		}
-		if err := json.Unmarshal(trimmed, &inc); err != nil {
+		if err := decodeStrictJSON(trimmed, &inc); err != nil {
 			return "", fmt.Errorf("invalid webhook config: %w", err)
 		}
 		if inc.URL != nil && !isSecretSentinel(*inc.URL) {
@@ -520,6 +545,23 @@ func (e *Engine) FireRuleAsync(ctx context.Context, cameraID string, ruleKey pro
 	return e.FireAsync(ctx, cameraID, string(ruleKey), dedupeKey, message, cooldown)
 }
 
+// FireThresholdRuleAsync loads ruleKey once, enforces rule.Enabled and rule.ThresholdValue,
+// and dispatches asynchronously with rule.CooldownSec.
+func (e *Engine) FireThresholdRuleAsync(ctx context.Context, cameraID string, ruleKey protocol.AlertRuleKey, dedupeKey string, observedValue float64, message string) (bool, error) {
+	rule, err := e.store.GetAlertRule(ctx, string(ruleKey))
+	if err != nil {
+		return false, err
+	}
+	if !rule.Enabled {
+		return false, nil
+	}
+	if rule.ThresholdValue == nil || !(observedValue >= *rule.ThresholdValue) {
+		return false, nil
+	}
+	cooldown := time.Duration(rule.CooldownSec) * time.Second
+	return e.FireAsync(ctx, cameraID, string(ruleKey), dedupeKey, message, cooldown)
+}
+
 // Fire deduplicates via cooldown, persists an alert_event, broadcasts to WebUI, and notifies all enabled channels concurrently.
 func (e *Engine) Fire(ctx context.Context, cameraID, ruleKey, dedupeKey, message string, cooldown time.Duration) (bool, error) {
 	ev, channels, fired, err := e.recordAndPrepare(ctx, cameraID, ruleKey, dedupeKey, message, cooldown)
@@ -565,7 +607,11 @@ func (e *Engine) recordAndPrepare(ctx context.Context, cameraID, ruleKey, dedupe
 	e.mu.Lock()
 	if cooldown > 0 && dedupeKey != "" {
 		last, err := e.store.LastAlertEventTime(ctx, dedupeKey)
-		if err == nil && !last.IsZero() && time.Since(last) < cooldown {
+		if err != nil {
+			e.mu.Unlock()
+			return store.AlertEvent{}, nil, false, fmt.Errorf("check alert cooldown: %w", err)
+		}
+		if !last.IsZero() && time.Since(last) < cooldown {
 			e.mu.Unlock()
 			return store.AlertEvent{}, nil, false, nil
 		}

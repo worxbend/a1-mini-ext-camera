@@ -120,13 +120,35 @@ func (h *Hub) scheduleIdleStopLocked(cam store.Camera, cs *cameraState) {
 			h.mu.Unlock()
 			return
 		}
+		st.ctrlGen++
+		ctrlGen := st.ctrlGen
+		sessID := st.edge.id
+		sender := st.edge.sender
 		st.status = protocol.StreamStatusStopping
 		st.statusDetail = ""
+		st.awaitingStartAck = false
+		st.startRequestID = ""
 		st.updatedAt = time.Now().UTC()
-		sender := st.edge.sender
 		h.mu.Unlock()
 
 		h.broadcastStatus(camID)
+
+		cs.cmdMu.Lock()
+		defer cs.cmdMu.Unlock()
+
+		h.mu.RLock()
+		stillCurrent := !h.closed &&
+			h.cameras[camID] == cs &&
+			cs.edge != nil &&
+			cs.edge.id == sessID &&
+			cs.edge.sender == sender &&
+			cs.ctrlGen == ctrlGen &&
+			cs.status == protocol.StreamStatusStopping &&
+			!h.isStreamDemandedLocked(cs)
+		h.mu.RUnlock()
+		if !stillCurrent {
+			return
+		}
 		_ = sendCommandToSender(sender, protocol.TypeStopStream, "", nil)
 	})
 }

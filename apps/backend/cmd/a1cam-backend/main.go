@@ -107,6 +107,12 @@ func run() error {
 		Logger:           logger,
 	})
 
+	logAlertErr := func(rule protocol.AlertRuleKey, err error) {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			logger.Warn("alert dispatch failed", "rule", rule, "error", err)
+		}
+	}
+
 	h.SetHooks(hub.Hooks{
 		OnFrameResult: func(_ store.Camera, requestID string, res protocol.FrameResultPayload) {
 			mediaMgr.HandleFrameResult(requestID, res)
@@ -116,43 +122,40 @@ func run() error {
 			mediaMgr.HandlePrintEvent(workCtx, ev)
 			switch ev.Kind {
 			case hub.PrintStarted:
-				_, _ = alertEng.FireRuleAsync(workCtx, ev.Camera.ID, protocol.AlertRulePrintStarted, "print_started:"+ev.Camera.ID,
+				_, err := alertEng.FireRuleAsync(workCtx, ev.Camera.ID, protocol.AlertRulePrintStarted, "print_started:"+ev.Camera.ID,
 					formatPrintMessage(ev.Camera.Name, "started printing", ev.State.SubtaskName))
+				logAlertErr(protocol.AlertRulePrintStarted, err)
 			case hub.PrintFinished:
-				_, _ = alertEng.FireRuleAsync(workCtx, ev.Camera.ID, protocol.AlertRulePrintFinished, "print_finished:"+ev.Camera.ID,
+				_, err := alertEng.FireRuleAsync(workCtx, ev.Camera.ID, protocol.AlertRulePrintFinished, "print_finished:"+ev.Camera.ID,
 					formatPrintMessage(ev.Camera.Name, "finished printing", ev.State.SubtaskName))
+				logAlertErr(protocol.AlertRulePrintFinished, err)
 			case hub.PrintFailed:
-				_, _ = alertEng.FireRuleAsync(workCtx, ev.Camera.ID, protocol.AlertRulePrintFailed, "print_failed:"+ev.Camera.ID,
+				_, err := alertEng.FireRuleAsync(workCtx, ev.Camera.ID, protocol.AlertRulePrintFailed, "print_failed:"+ev.Camera.ID,
 					formatPrintFailedMessage(ev.Camera.Name, ev.State.SubtaskName))
+				logAlertErr(protocol.AlertRulePrintFailed, err)
 			}
 		},
 		OnTelemetry: func(cam store.Camera, tel protocol.PiTelemetry) {
 			workCtx := mediaMgr.WorkContext()
-			overheatThreshold := 72.0
-			overheatEnabled := true
-			if rule, rErr := alertEng.GetRule(workCtx, protocol.AlertRulePiOverheat); rErr == nil {
-				overheatEnabled = rule.Enabled
-				if rule.ThresholdValue != nil {
-					overheatThreshold = *rule.ThresholdValue
-				}
-			}
-			if overheatEnabled && tel.CPUTempC >= overheatThreshold {
-				_, _ = alertEng.FireRuleAsync(workCtx, cam.ID, protocol.AlertRulePiOverheat, "overheat:"+cam.ID,
-					fmt.Sprintf("%s Pi Zero 2 W CPU temperature high: %.1f°C", cam.Name, tel.CPUTempC))
-			}
+			_, err := alertEng.FireThresholdRuleAsync(workCtx, cam.ID, protocol.AlertRulePiOverheat, "overheat:"+cam.ID, tel.CPUTempC,
+				fmt.Sprintf("%s Pi Zero 2 W CPU temperature high: %.1f°C", cam.Name, tel.CPUTempC))
+			logAlertErr(protocol.AlertRulePiOverheat, err)
 			if tel.UnderVoltage || tel.ThrottledNow {
-				_, _ = alertEng.FireRuleAsync(workCtx, cam.ID, protocol.AlertRulePiThrottled, "throttled:"+cam.ID,
+				_, err := alertEng.FireRuleAsync(workCtx, cam.ID, protocol.AlertRulePiThrottled, "throttled:"+cam.ID,
 					fmt.Sprintf("%s Pi Zero 2 W throttling detected (flags=0x%x)", cam.Name, tel.ThrottledFlags))
+				logAlertErr(protocol.AlertRulePiThrottled, err)
 			}
 		},
 		OnOnlineChange: func(cam store.Camera, online bool) {
 			workCtx := mediaMgr.WorkContext()
 			if online {
-				_, _ = alertEng.FireRuleAsync(workCtx, cam.ID, protocol.AlertRuleCameraOnline, "online:"+cam.ID,
+				_, err := alertEng.FireRuleAsync(workCtx, cam.ID, protocol.AlertRuleCameraOnline, "online:"+cam.ID,
 					fmt.Sprintf("%s is back online", cam.Name))
+				logAlertErr(protocol.AlertRuleCameraOnline, err)
 			} else {
-				_, _ = alertEng.FireRuleAsync(workCtx, cam.ID, protocol.AlertRuleCameraOffline, "offline:"+cam.ID,
+				_, err := alertEng.FireRuleAsync(workCtx, cam.ID, protocol.AlertRuleCameraOffline, "offline:"+cam.ID,
 					fmt.Sprintf("%s went offline", cam.Name))
+				logAlertErr(protocol.AlertRuleCameraOffline, err)
 			}
 		},
 	})
@@ -212,13 +215,18 @@ func run() error {
 
 	var shutdownErrs []error
 
-	// 2. Drain active HTTP requests.
-	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+	// 2. Drain active HTTP requests within a bounded 5s sub-budget so slow media downloads
+	// cannot starve hub, media, or alert drain.
+	httpCtx, cancelHTTP := context.WithTimeout(shutdownCtx, 5*time.Second)
+	if err := httpServer.Shutdown(httpCtx); err != nil {
 		logger.Error("http server graceful shutdown failed", "error", err)
+		_ = httpServer.Close()
 		shutdownErrs = append(shutdownErrs, err)
 	}
+	cancelHTTP()
 
-	// 3. Close hub timers, edge/browser sessions, and hook queues bounded by shutdownCtx.
+	// 3. Close hub timers, edge/browser sessions, and hook queues within a bounded 3s sub-budget.
+	hubCtx, cancelHub := context.WithTimeout(shutdownCtx, 3*time.Second)
 	hubDone := make(chan struct{})
 	go func() {
 		h.Close()
@@ -226,22 +234,27 @@ func run() error {
 	}()
 	select {
 	case <-hubDone:
-	case <-shutdownCtx.Done():
-		logger.Error("hub graceful close timed out", "error", shutdownCtx.Err())
-		shutdownErrs = append(shutdownErrs, fmt.Errorf("hub close: %w", shutdownCtx.Err()))
+	case <-hubCtx.Done():
+		logger.Error("hub graceful close timed out", "error", hubCtx.Err())
+		shutdownErrs = append(shutdownErrs, fmt.Errorf("hub close: %w", hubCtx.Err()))
 	}
+	cancelHub()
 
-	// 4. Drain in-flight uploads, ffmpeg timelapse assemblies, backups, and quota pruning.
-	if err := mediaMgr.Shutdown(shutdownCtx); err != nil {
+	// 4. Drain in-flight uploads, ffmpeg timelapse assemblies, backups, and quota pruning (8s budget).
+	mediaCtx, cancelMedia := context.WithTimeout(shutdownCtx, 8*time.Second)
+	if err := mediaMgr.Shutdown(mediaCtx); err != nil {
 		logger.Error("media manager graceful drain failed", "error", err)
 		shutdownErrs = append(shutdownErrs, err)
 	}
+	cancelMedia()
 
-	// 5. Drain in-flight asynchronous alert webhook deliveries.
-	if err := alertEng.Shutdown(shutdownCtx); err != nil {
+	// 5. Drain in-flight asynchronous alert webhook deliveries (4s budget).
+	alertCtx, cancelAlert := context.WithTimeout(shutdownCtx, 4*time.Second)
+	if err := alertEng.Shutdown(alertCtx); err != nil {
 		logger.Error("alert engine graceful drain failed", "error", err)
 		shutdownErrs = append(shutdownErrs, err)
 	}
+	cancelAlert()
 
 	if srvErr := <-serverErrCh; srvErr != nil {
 		shutdownErrs = append(shutdownErrs, srvErr)

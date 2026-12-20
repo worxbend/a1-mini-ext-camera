@@ -163,11 +163,26 @@ func (m *Manager) captureSnapshotFromRTSP(ctx context.Context, cam store.Camera)
 
 // HandleUploadedFrame stores an uploaded JPEG from an idle Pi agent (snapshot or timelapse frame).
 func (m *Manager) HandleUploadedFrame(ctx context.Context, uploadToken string, tok auth.ScopedToken, jpegBytes []byte) (store.MediaItem, error) {
+	notifyPending := func(item store.MediaItem, err error) {
+		if tok.Reason == "timelapse" {
+			return
+		}
+		if ps := m.popPendingByToken(uploadToken); ps != nil {
+			select {
+			case ps.ch <- snapshotResult{item: item, err: err}:
+			default:
+			}
+		}
+	}
+
 	if len(jpegBytes) == 0 {
-		return store.MediaItem{}, errors.New("empty frame upload")
+		err := errors.New("empty frame upload")
+		notifyPending(store.MediaItem{}, err)
+		return store.MediaItem{}, err
 	}
 	cam, err := m.store.GetCamera(ctx, tok.CameraID)
 	if err != nil {
+		notifyPending(store.MediaItem{}, err)
 		return store.MediaItem{}, err
 	}
 
@@ -179,12 +194,7 @@ func (m *Manager) HandleUploadedFrame(ctx context.Context, uploadToken string, t
 	}
 
 	item, err := m.saveSnapshotBytes(ctx, cam, jpegBytes, fmt.Sprintf("Snapshot %s", time.Now().UTC().Format("2006-01-02 15:04:05")))
-	if ps := m.popPendingByToken(uploadToken); ps != nil {
-		select {
-		case ps.ch <- snapshotResult{item: item, err: err}:
-		default:
-		}
-	}
+	notifyPending(item, err)
 	return item, err
 }
 

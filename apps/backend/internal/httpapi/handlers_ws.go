@@ -13,12 +13,14 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/auth"
+	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/store"
 	"github.com/worxbend/a1-mini-ext-camera/pkg/protocol"
 )
 
 const (
 	edgeLastSeenThrottle = 30 * time.Second
 	edgeLastSeenTimeout  = 2 * time.Second
+	edgeWSReadLimitBytes = 128 << 10
 	maxFrameUploadBytes  = 15 << 20
 )
 
@@ -56,7 +58,8 @@ func (s *Server) handleEdgeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
-	cam, err := s.deps.Store.GetCameraByTokenHash(r.Context(), auth.HashToken(token))
+	tokenHash := auth.HashToken(token)
+	cam, err := s.deps.Store.GetCameraByTokenHash(r.Context(), tokenHash)
 	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid camera token"})
 		return
@@ -68,10 +71,19 @@ func (s *Server) handleEdgeWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	conn.SetReadLimit(edgeWSReadLimitBytes)
 	defer func() { _ = conn.CloseNow() }()
 
 	sessCtx, cancelSess := context.WithCancel(r.Context())
 	defer cancelSess()
+
+	// Re-verify before RegisterEdge so deletes/rotations during upgrade do not emit online hooks.
+	preCtx, preCancel := context.WithTimeout(sessCtx, edgeLastSeenTimeout)
+	preCam, preErr := s.deps.Store.GetCameraByTokenHash(preCtx, tokenHash)
+	preCancel()
+	if preErr != nil || preCam.ID != cam.ID {
+		return
+	}
 
 	sender := &wsEdgeSender{conn: conn, ctx: sessCtx}
 	sessID := s.deps.Hub.RegisterEdge(cam, sender)
@@ -79,6 +91,21 @@ func (s *Server) handleEdgeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.deps.Hub.UnregisterEdge(cam, sessID)
+
+	// Re-verify immediately after RegisterEdge to close any delete/rotation race during registration.
+	postCtx, postCancel := context.WithTimeout(sessCtx, edgeLastSeenTimeout)
+	postCam, postErr := s.deps.Store.GetCameraByTokenHash(postCtx, tokenHash)
+	if postErr != nil || postCam.ID != cam.ID {
+		if _, getErr := s.deps.Store.GetCamera(postCtx, cam.ID); errors.Is(getErr, store.ErrNotFound) {
+			postCancel()
+			s.deps.Hub.RemoveCamera(cam.ID)
+			return
+		}
+		postCancel()
+		s.deps.Hub.UnregisterEdge(cam, sessID)
+		return
+	}
+	postCancel()
 
 	var lastTouched time.Time
 	touchLastSeen := func() {
@@ -186,7 +213,7 @@ func (s *Server) handleBrowserWS(w http.ResponseWriter, r *http.Request) {
 	readCtx := conn.CloseRead(r.Context())
 
 	// Subscribe BEFORE sending initial camera_status snapshots so no live transitions are missed.
-	eventsCh, unsub := s.deps.Hub.SubscribeBrowser()
+	eventsCh, unsub := s.deps.Hub.SubscribeBrowser(currentUser(r).ID, currentSessionHash(r))
 	defer unsub()
 
 	if cams, err := s.deps.Store.ListCameras(readCtx); err == nil {

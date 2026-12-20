@@ -872,3 +872,158 @@ func TestSupervisorCheckLivenessDetectsWedgedOpMuWithoutBlocking(t *testing.T) {
 		t.Fatalf("CheckLiveness blocked for %v while opMu was held", time.Since(start))
 	}
 }
+
+func TestSupervisorLiveReplacementSuppressesStaleIdleAndPreservesSingleCSI(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	csiLockDir := filepath.Join(dir, "csi.lock")
+	overlapFile := filepath.Join(dir, "overlap.flag")
+
+	vidBin := writeScript(t, dir, "vid-replace.sh", fmt.Sprintf(`
+if ! mkdir %q 2>/dev/null; then
+  echo "VID_OVERLAP" > %q
+  exit 2
+fi
+trap 'rmdir %q 2>/dev/null; exit 0' TERM INT
+sleep 30
+`, csiLockDir, overlapFile, csiLockDir))
+
+	ffBin := writeScript(t, dir, "ff-replace.sh", `sleep 30`)
+
+	sup := NewSupervisor(vidBin, "rpicam-still", ffBin, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	sup.gracePeriod = 100 * time.Millisecond
+	sup.liveConfirmDelay = 60 * time.Millisecond
+
+	type event struct {
+		status protocol.StreamStatus
+		detail string
+	}
+	var evMu sync.Mutex
+	var events []event
+	evCh := make(chan event, 16)
+	onState := func(st protocol.StreamStatus, detail string) {
+		ev := event{status: st, detail: detail}
+		evMu.Lock()
+		events = append(events, ev)
+		evMu.Unlock()
+		evCh <- ev
+	}
+
+	waitStatus := func(want protocol.StreamStatus) {
+		t.Helper()
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case ev := <-evCh:
+				if ev.status == want {
+					return
+				}
+			case <-timer.C:
+				t.Fatalf("timed out waiting for status %q (seen=%+v)", want, events)
+			}
+		}
+	}
+
+	ctx := context.Background()
+	if err := sup.StartStream(ctx, validStreamCmd("1080p15"), onState); err != nil {
+		t.Fatalf("first StartStream failed: %v", err)
+	}
+	waitStatus(protocol.StreamStatusLive)
+
+	// Replacing the active stream must NOT emit a spurious Idle("") for the outgoing pipeline.
+	if err := sup.StartStream(ctx, validStreamCmd("720p24"), onState); err != nil {
+		t.Fatalf("replacement StartStream failed: %v", err)
+	}
+	waitStatus(protocol.StreamStatusLive)
+
+	// External StopStream must still emit Idle("").
+	sup.StopStream()
+	waitStatus(protocol.StreamStatusIdle)
+
+	if raw, err := os.ReadFile(overlapFile); err == nil {
+		t.Fatalf("CSI overlap detected during live replacement: %s", string(raw))
+	}
+
+	evMu.Lock()
+	defer evMu.Unlock()
+	want := []event{
+		{status: protocol.StreamStatusStarting, detail: ""},
+		{status: protocol.StreamStatusLive, detail: ""},
+		{status: protocol.StreamStatusStarting, detail: ""},
+		{status: protocol.StreamStatusLive, detail: ""},
+		{status: protocol.StreamStatusIdle, detail: ""},
+	}
+	if !slices.Equal(events, want) {
+		t.Fatalf("stream state sequence = %+v, want %+v", events, want)
+	}
+}
+
+func TestSupervisorCheckLivenessPreservesMonotonicClockAndUnlockClears(t *testing.T) {
+	t.Parallel()
+
+	sup := NewSupervisor("rpicam-vid", "rpicam-still", "ffmpeg", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	sup.stillTimeout = 10 * time.Second
+
+	// Default time.Now() preserves Go's monotonic clock reading in opHoldStart.
+	sup.lockOp()
+	stored := sup.opHoldStart.Load()
+	if stored == nil {
+		sup.unlockOp()
+		t.Fatal("expected opHoldStart to be non-nil while opMu held")
+	}
+	if !strings.Contains(stored.String(), " m=") {
+		sup.unlockOp()
+		t.Fatalf("expected opHoldStart to preserve Go monotonic reading, got %q", stored.String())
+	}
+
+	// Concurrent lock-free CheckLiveness calls while opMu is held must never block or race.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				if err := sup.CheckLiveness(); err != nil {
+					t.Errorf("unexpected liveness error on fresh lock: %v", err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	sup.unlockOp()
+	if got := sup.opHoldStart.Load(); got != nil {
+		t.Fatalf("expected opHoldStart to be nil after unlockOp, got %v", *got)
+	}
+
+	// Verify monotonic-preserving synthetic progression and backward wall-clock step safety.
+	base := time.Now()
+	var clockMu sync.Mutex
+	cur := base
+	sup.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return cur
+	}
+
+	sup.lockOp()
+	defer sup.unlockOp()
+
+	// Simulated backward clock step yields negative elapsed duration -> stays healthy.
+	clockMu.Lock()
+	cur = base.Add(-10 * time.Minute)
+	clockMu.Unlock()
+	if err := sup.CheckLiveness(); err != nil {
+		t.Fatalf("expected healthy on backward clock delta, got %v", err)
+	}
+
+	// Forward monotonic advance past stillTimeout + 5s -> reports error.
+	clockMu.Lock()
+	cur = base.Add(16 * time.Second)
+	clockMu.Unlock()
+	if err := sup.CheckLiveness(); err == nil {
+		t.Fatal("expected CheckLiveness error when monotonic duration exceeds stillTimeout + 5s")
+	}
+}

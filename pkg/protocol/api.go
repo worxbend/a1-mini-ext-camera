@@ -20,6 +20,27 @@ const (
 	FrameResultError         FrameResultStatus = "error"
 )
 
+// Validate checks that s is a supported frame capture result status.
+func (s FrameResultStatus) Validate() error {
+	switch s {
+	case FrameResultUploaded, FrameResultBusyStreaming, FrameResultError:
+		return nil
+	default:
+		return fmt.Errorf("invalid frame result status %q", s)
+	}
+}
+
+// Validate checks that p carries a valid frame result status and well-formed detail text.
+func (p FrameResultPayload) Validate() error {
+	if err := p.Status.Validate(); err != nil {
+		return err
+	}
+	if strings.ContainsRune(p.Detail, '\x00') {
+		return errors.New("frame result detail contains null byte")
+	}
+	return nil
+}
+
 // BrowserEventType identifies the event type sent over /ws/v1/events.
 type BrowserEventType string
 
@@ -199,17 +220,25 @@ type UpdateAlertRuleRequest struct {
 	CooldownSec    *int     `json:"cooldown_sec,omitempty"`
 }
 
+func validateAlertCooldown(cooldownSec *int) error {
+	if cooldownSec == nil {
+		return nil
+	}
+	if *cooldownSec < 0 || *cooldownSec > 7*24*3600 {
+		return fmt.Errorf("invalid cooldown_sec %d (must be 0..604800)", *cooldownSec)
+	}
+	return nil
+}
+
 // Validate checks alert rule update bounds.
 func (r UpdateAlertRuleRequest) Validate() error {
-	if r.CooldownSec != nil {
-		if *r.CooldownSec < 0 || *r.CooldownSec > 7*24*3600 {
-			return fmt.Errorf("invalid cooldown_sec %d (must be 0..604800)", *r.CooldownSec)
-		}
+	if err := validateAlertCooldown(r.CooldownSec); err != nil {
+		return err
 	}
 	if r.ThresholdValue != nil {
 		v := *r.ThresholdValue
-		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1000 {
-			return fmt.Errorf("invalid threshold_value %v (must be finite and 0..1000)", v)
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 1 || v > 100 {
+			return fmt.Errorf("invalid threshold_value %v (must be finite and 1..100)", v)
 		}
 	}
 	return nil
@@ -220,14 +249,51 @@ func (r UpdateAlertRuleRequest) ValidateForRule(key AlertRuleKey) error {
 	if err := key.Validate(); err != nil {
 		return err
 	}
-	if r.CooldownSec != nil {
-		if *r.CooldownSec < 0 || *r.CooldownSec > 7*24*3600 {
-			return fmt.Errorf("invalid cooldown_sec %d (must be 0..604800)", *r.CooldownSec)
-		}
+	if err := validateAlertCooldown(r.CooldownSec); err != nil {
+		return err
 	}
 	if r.ThresholdValue != nil {
 		if err := key.ValidateThreshold(*r.ThresholdValue); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// UpdateCameraControlsRequest is the payload for POST /api/v1/cameras/{id}/controls.
+type UpdateCameraControlsRequest struct {
+	Preset          string           `json:"preset,omitempty"`
+	Profile         *StreamProfile   `json:"profile,omitempty"`
+	Controls        *CameraControls  `json:"controls,omitempty"`
+	Mode            *StreamMode      `json:"mode,omitempty"`
+	TimelapseConfig *TimelapseConfig `json:"timelapse_config,omitempty"`
+}
+
+// Validate checks optional camera preset, profile, controls, stream mode, and timelapse overrides.
+func (r UpdateCameraControlsRequest) Validate() error {
+	if r.Preset != "" {
+		if _, ok := PresetProfile(r.Preset); !ok {
+			return fmt.Errorf("unknown preset %q", r.Preset)
+		}
+	}
+	if r.Profile != nil {
+		if err := r.Profile.Validate(); err != nil {
+			return fmt.Errorf("profile: %w", err)
+		}
+	}
+	if r.Controls != nil {
+		if err := r.Controls.Validate(); err != nil {
+			return fmt.Errorf("controls: %w", err)
+		}
+	}
+	if r.Mode != nil {
+		if err := r.Mode.Validate(); err != nil {
+			return fmt.Errorf("mode: %w", err)
+		}
+	}
+	if r.TimelapseConfig != nil {
+		if err := r.TimelapseConfig.Validate(); err != nil {
+			return fmt.Errorf("timelapse_config: %w", err)
 		}
 	}
 	return nil

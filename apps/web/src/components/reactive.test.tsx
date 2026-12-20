@@ -7,6 +7,7 @@ import { App } from "../App";
 import { VideoViewport } from "./VideoViewport";
 import { MediaGallery } from "./MediaGallery";
 import { AlertsView } from "./AlertsView";
+import { CameraSettingsDrawer } from "./CameraSettingsDrawer";
 import { ChangePasswordModal } from "./ChangePasswordModal";
 import { AddCameraModal } from "./AddCameraModal";
 import type { AlertChannel, AlertEvent, AlertRule, Camera, MediaItem } from "../types/protocol";
@@ -1000,5 +1001,516 @@ describe("SolidJS v2 reactive stability & WebUI components", () => {
     flush();
 
     expect(host.textContent).toContain("Sign In");
+  });
+
+  it("switches VideoViewport layout classes cleanly on fullscreenchange", async () => {
+    vi.spyOn(api, "watchStart").mockResolvedValue({
+      viewer_id: "viewer-fs",
+      online: true,
+      stream_path: "cam_a1-mini",
+      playback_token: "tok-fs",
+      whep_url: "/whep/cam_a1-mini/whep",
+      hls_url: "/hls/cam_a1-mini/index.m3u8?token=tok-fs",
+      runtime: makeCamera().runtime,
+    });
+    vi.spyOn(api, "watchStop").mockResolvedValue(undefined);
+    vi.spyOn(playerMod, "attachStreamPlayer").mockReturnValue({
+      stop: vi.fn(),
+      updateCredentials: vi.fn(),
+    });
+
+    const [store] = createStore<{ cameras: Camera[] }>({ cameras: [makeCamera()] });
+
+    dispose = render(
+      () => (
+        <VideoViewport
+          camera={store.cameras[0]}
+          onCameraUpdated={() => {}}
+          onOpenSettings={() => {}}
+          onToast={() => {}}
+        />
+      ),
+      host,
+    );
+
+    flush();
+    await flushMicrotasks();
+
+    const section = host.querySelector("section")!;
+    const video = host.querySelector("video")!;
+    const stage = video.parentElement as HTMLDivElement;
+
+    expect(section.className).toContain("rounded-2xl");
+    expect(section.className).not.toContain("h-screen");
+    expect(stage.className).toContain("aspect-video");
+    expect(stage.className).not.toContain("flex-1");
+
+    // Enter fullscreen on containerEl
+    Object.defineProperty(document, "fullscreenElement", {
+      value: section,
+      configurable: true,
+    });
+    document.dispatchEvent(new Event("fullscreenchange"));
+    flush();
+
+    expect(section.className).toContain("h-screen");
+    expect(section.className).toContain("w-screen");
+    expect(section.className).toContain("rounded-none");
+    expect(section.className).toContain("border-0");
+    expect(section.className).toContain("bg-black");
+    expect(stage.className).toContain("flex-1");
+    expect(stage.className).toContain("min-h-0");
+    expect(stage.className).not.toContain("aspect-video");
+
+    // Exit fullscreen
+    Object.defineProperty(document, "fullscreenElement", {
+      value: null,
+      configurable: true,
+    });
+    document.dispatchEvent(new Event("fullscreenchange"));
+    flush();
+
+    expect(section.className).toContain("rounded-2xl");
+    expect(section.className).not.toContain("h-screen");
+    expect(stage.className).toContain("aspect-video");
+  });
+
+  it("resyncs MediaGallery and AlertsView on WebSocket reconnect without clobbering unsaved RuleRow edits", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+
+    const cam1 = makeCamera({ id: "cam-1", slug: "a1-mini", name: "A1 Mini" });
+    const rule: AlertRule = {
+      rule_key: "pi_overheat",
+      enabled: true,
+      threshold_value: 72,
+      cooldown_sec: 900,
+      updated_at: "2026-01-01T00:00:00Z",
+    };
+
+    vi.spyOn(api, "getInfo").mockResolvedValue({
+      service: "a1cam",
+      version: "0.1.0",
+      storage_driver: "local",
+      default_profile: cam1.profile,
+      ingest_protocol: "srt",
+      playback: ["webrtc", "ll-hls"],
+      bambu_mqtt_mode: "read-only",
+    });
+    vi.spyOn(api, "getMe").mockResolvedValue({ user: { id: "u-1", username: "admin" } });
+    vi.spyOn(api, "listCameras").mockResolvedValue({ cameras: [cam1] });
+    vi.spyOn(api, "watchStart").mockResolvedValue({
+      viewer_id: "v-resync",
+      online: true,
+      stream_path: "cam_a1-mini",
+      playback_token: "tok",
+      whep_url: "/whep/cam_a1-mini/whep",
+      hls_url: "/hls/cam_a1-mini/index.m3u8?token=tok",
+      runtime: cam1.runtime,
+    });
+    vi.spyOn(api, "watchStop").mockResolvedValue(undefined);
+    vi.spyOn(playerMod, "attachStreamPlayer").mockReturnValue({
+      stop: vi.fn(),
+      updateCredentials: vi.fn(),
+    });
+
+    const listMediaSpy = vi.spyOn(api, "listMedia").mockResolvedValue({
+      items: [],
+      used_bytes: 0,
+      quota_bytes: 18 * (1 << 30),
+      by_kind: {},
+    });
+    const listChannelsSpy = vi.spyOn(api, "listAlertChannels").mockResolvedValue({ channels: [] });
+    const listRulesSpy = vi.spyOn(api, "listAlertRules").mockResolvedValue({ rules: [rule] });
+    const listEventsSpy = vi
+      .spyOn(api, "listAlertEvents")
+      .mockResolvedValueOnce({ events: [] })
+      .mockResolvedValueOnce({
+        events: [
+          {
+            id: "ev-reconn",
+            rule_key: "pi_overheat",
+            dedupe_key: "d-reconn",
+            message: "Missed overheat alert",
+            created_at: "2026-01-01T00:05:00Z",
+          },
+        ],
+      });
+
+    dispose = render(() => <App />, host);
+    flush();
+    await vi.advanceTimersByTimeAsync(0);
+    flush();
+    FakeWebSocket.instances[0]!.emitOpen();
+
+    // Switch to Media Gallery -> initial fetch, then WS drop + reconnect triggers resync
+    const galleryTab = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Media Gallery")!;
+    galleryTab.click();
+    flush();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(listMediaSpy).toHaveBeenCalledTimes(1);
+
+    FakeWebSocket.instances[0]!.emitClose();
+    await vi.advanceTimersByTimeAsync(1100);
+    FakeWebSocket.instances[1]!.emitOpen();
+    await vi.advanceTimersByTimeAsync(0);
+    flush();
+    expect(listMediaSpy).toHaveBeenCalledTimes(2);
+
+    // Switch to Alerts tab -> edit RuleRow unsaved value -> WS drop + reconnect fetches events only
+    const alertsTab = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Alerts")!;
+    alertsTab.click();
+    flush();
+    await vi.advanceTimersByTimeAsync(0);
+    flush();
+    expect(listChannelsSpy).toHaveBeenCalledTimes(1);
+    expect(listRulesSpy).toHaveBeenCalledTimes(1);
+    expect(listEventsSpy).toHaveBeenCalledTimes(1);
+
+    const thresholdInput = host.querySelector<HTMLInputElement>('input[aria-label="Pi Overheat threshold"]')!;
+    thresholdInput.value = "81";
+    thresholdInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+
+    FakeWebSocket.instances[1]!.emitClose();
+    await vi.advanceTimersByTimeAsync(1100);
+    FakeWebSocket.instances[2]!.emitOpen();
+    await vi.advanceTimersByTimeAsync(0);
+    flush();
+
+    expect(listEventsSpy).toHaveBeenCalledTimes(2);
+    expect(listRulesSpy).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain("Missed overheat alert");
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="Pi Overheat threshold"]')!.value).toBe("81");
+  });
+
+  it("handles CameraSettingsDrawer reactive resync, custom preset omission, clamping, token rotation confirm/copy/busy guard, and Escape", async () => {
+    const customCam = makeCamera({
+      id: "cam-custom",
+      name: "Custom Cam",
+      profile: {
+        preset: "custom",
+        width: 1280,
+        height: 960,
+        fps: 20,
+        bitrate_kbps: 1800,
+        keyframe_sec: 2,
+      },
+      controls: {
+        rotation_deg: 90,
+        hflip: true,
+        vflip: false,
+        ev: 0.4,
+        awb: "indoor",
+      },
+      timelapse_config: {
+        enabled: true,
+        trigger_mode: "both",
+        interval_sec: 45,
+        output_fps: 30,
+      },
+    });
+    const secondCam = makeCamera({
+      id: "cam-2",
+      name: "Second Cam",
+      profile: {
+        preset: "720p24",
+        width: 1280,
+        height: 720,
+        fps: 24,
+        bitrate_kbps: 1600,
+        keyframe_sec: 2,
+      },
+      controls: {
+        rotation_deg: 180,
+        hflip: false,
+        vflip: true,
+        ev: -0.6,
+        awb: "daylight",
+      },
+      timelapse_config: {
+        enabled: false,
+        trigger_mode: "interval",
+        interval_sec: 60,
+        output_fps: 20,
+      },
+    });
+
+    const updateSpy = vi.fn(async (_id: string, _payload: unknown) => ({ camera: customCam }));
+    vi.spyOn(api, "updateControls").mockImplementation(updateSpy);
+
+    let resolveRotate!: (res: { token: string }) => void;
+    const rotateSpy = vi.spyOn(api, "rotateCameraToken").mockImplementation(
+      () =>
+        new Promise<{ token: string }>((resolve) => {
+          resolveRotate = resolve;
+        }),
+    );
+    const restartSpy = vi.spyOn(api, "restartStream").mockResolvedValue({ status: "ok" });
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const execSpy = vi.fn(() => true);
+    document.execCommand = execSpy;
+    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+
+    const [activeCam, setActiveCam] = createSignal<Camera>(customCam);
+    const onClose = vi.fn();
+    const onUpdated = vi.fn();
+    const toasts: string[] = [];
+
+    dispose = render(
+      () => (
+        <CameraSettingsDrawer
+          camera={activeCam()}
+          onClose={onClose}
+          onUpdated={onUpdated}
+          onDeleted={() => {}}
+          onToast={(m) => toasts.push(m)}
+        />
+      ),
+      host,
+    );
+    flush();
+
+    // Custom preset omits `preset` field and clamps out-of-range timelapse interval/fps
+    const intervalInput = host.querySelector<HTMLInputElement>("#tl-interval-sec")!;
+    intervalInput.value = "2";
+    intervalInput.dispatchEvent(new Event("input", { bubbles: true }));
+
+    const fpsInput = host.querySelector<HTMLInputElement>("#tl-output-fps")!;
+    fpsInput.value = "120";
+    fpsInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+
+    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Apply Settings")!;
+    saveBtn.click();
+    await flushMicrotasks();
+
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    const sentPayload = updateSpy.mock.calls[0]![1] as Record<string, unknown>;
+    expect(sentPayload).not.toHaveProperty("preset");
+    expect(sentPayload.timelapse_config).toEqual({
+      enabled: true,
+      trigger_mode: "both",
+      interval_sec: 5,
+      output_fps: 60,
+    });
+    expect(onUpdated).toHaveBeenCalledTimes(1);
+
+    // Declined window.confirm blocks restart and token rotation
+    const restartBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Restart Stream")!;
+    restartBtn.click();
+    await flushMicrotasks();
+    expect(restartSpy).not.toHaveBeenCalled();
+
+    const rotateBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Rotate Edge Bearer Token"),
+    )!;
+    rotateBtn.click();
+    await flushMicrotasks();
+    expect(rotateSpy).not.toHaveBeenCalled();
+
+    // Confirmed token rotation enforces busy guard against double-click, displays Copy button, and copies token
+    confirmSpy.mockReturnValue(true);
+    rotateBtn.click();
+    flush();
+    expect(rotateBtn.disabled).toBe(true);
+    rotateBtn.click();
+    expect(rotateSpy).toHaveBeenCalledTimes(1);
+
+    resolveRotate({ token: "edge_tok_rotated_123" });
+    await flushMicrotasks();
+    flush();
+
+    expect(host.textContent).toContain("edge_tok_rotated_123");
+    const copyBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Copy")!;
+    copyBtn.click();
+    await flushMicrotasks();
+    flush();
+    expect(execSpy).toHaveBeenCalledWith("copy");
+    expect(toasts.at(-1)).toContain("Copied rotated token");
+
+    // Reactive camera switch resyncs inputs and clears rotatedToken
+    setActiveCam(secondCam);
+    flush();
+    expect(host.querySelector<HTMLSelectElement>("#camera-quality-preset")!.value).toBe("720p24");
+    expect(host.querySelector<HTMLInputElement>("#tl-interval-sec")!.value).toBe("60");
+    expect(host.querySelector<HTMLInputElement>("#tl-output-fps")!.value).toBe("20");
+    expect(host.textContent).not.toContain("edge_tok_rotated_123");
+
+    // Saving a named preset includes `preset` in payload
+    saveBtn.click();
+    await flushMicrotasks();
+    expect(updateSpy).toHaveBeenCalledTimes(2);
+    expect(updateSpy.mock.calls[1]![1]).toMatchObject({ preset: "720p24" });
+
+    // Escape dismisses drawer
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("enforces per-rule threshold bounds and preserves unsaved RuleRow edits across channel add and delete in AlertsView", async () => {
+    const initialChannel: AlertChannel = {
+      id: "ch-1",
+      kind: "telegram",
+      name: "Initial Bot",
+      enabled: true,
+      config_summary: { chat_id: "100", has_bot_token: true },
+      created_at: "2026-01-01T00:00:00Z",
+    };
+    const addedChannel: AlertChannel = {
+      id: "ch-2",
+      kind: "discord",
+      name: "Discord Ops",
+      enabled: true,
+      config_summary: { webhook_host: "discord.com", has_webhook_url: true },
+      created_at: "2026-01-01T00:01:00Z",
+    };
+    const rules: AlertRule[] = [
+      {
+        rule_key: "pi_overheat",
+        enabled: true,
+        threshold_value: 75,
+        cooldown_sec: 900,
+        updated_at: "2026-01-01T00:00:00Z",
+      },
+      {
+        rule_key: "quota_warn",
+        enabled: true,
+        threshold_value: 85,
+        cooldown_sec: 3600,
+        updated_at: "2026-01-01T00:00:00Z",
+      },
+    ];
+
+    const listRulesSpy = vi.spyOn(api, "listAlertRules").mockResolvedValue({ rules });
+    vi.spyOn(api, "listAlertChannels").mockResolvedValue({ channels: [initialChannel] });
+    vi.spyOn(api, "listAlertEvents").mockResolvedValue({ events: [] });
+    vi.spyOn(api, "createAlertChannel").mockResolvedValue({ channel: addedChannel });
+    vi.spyOn(api, "deleteAlertChannel").mockResolvedValue(undefined);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    dispose = render(() => <AlertsView onToast={() => {}} />, host);
+    flush();
+    await flushMicrotasks();
+    flush();
+
+    // Per-rule threshold bounds match pkg/protocol/api.go
+    const overheatInput = host.querySelector<HTMLInputElement>('input[aria-label="Pi Overheat threshold"]')!;
+    const quotaInput = host.querySelector<HTMLInputElement>('input[aria-label="Storage Quota Warning threshold"]')!;
+    expect(overheatInput.min).toBe("40");
+    expect(overheatInput.max).toBe("100");
+    expect(quotaInput.min).toBe("1");
+    expect(quotaInput.max).toBe("100");
+
+    // Make an unsaved edit to RuleRow
+    overheatInput.value = "88";
+    overheatInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+
+    // Add a channel -> channels updates directly, rules NOT re-fetched, unsaved edit "88" preserved
+    const providerSelect = host.querySelector<HTMLSelectElement>("#alert-provider")!;
+    providerSelect.value = "discord";
+    providerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    const nameInput = host.querySelector<HTMLInputElement>("#alert-name")!;
+    nameInput.value = "Discord Ops";
+    nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+
+    const fieldA = host.querySelector<HTMLInputElement>("#alert-field-a")!;
+    fieldA.value = "https://discord.com/api/webhooks/1/secret";
+    fieldA.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+
+    host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await flushMicrotasks();
+    flush();
+
+    expect(host.textContent).toContain("Discord Ops");
+    expect(listRulesSpy).toHaveBeenCalledTimes(1);
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="Pi Overheat threshold"]')!.value).toBe("88");
+
+    // Delete a channel -> removes directly, rules NOT re-fetched, unsaved edit "88" still preserved
+    const deleteBtns = Array.from(host.querySelectorAll("button")).filter((b) => b.textContent === "Delete");
+    deleteBtns[0]!.click();
+    await flushMicrotasks();
+    flush();
+
+    expect(host.textContent).not.toContain("Initial Bot");
+    expect(host.textContent).toContain("Discord Ops");
+    expect(listRulesSpy).toHaveBeenCalledTimes(1);
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="Pi Overheat threshold"]')!.value).toBe("88");
+  });
+
+  it("renders inline rename Cancel button and guards double-submit in MediaGallery", async () => {
+    const snapItem: MediaItem = {
+      id: "m-rename",
+      camera_id: "cam-1",
+      kind: "snapshot",
+      title: "Original Title",
+      object_key: "cam/snap.jpg",
+      thumb_key: "cam/snap.jpg",
+      content_type: "image/jpeg",
+      size_bytes: 1024,
+      duration_sec: 0,
+      pinned: false,
+      created_at: "2026-01-01T00:00:00Z",
+    };
+
+    vi.spyOn(api, "listMedia").mockResolvedValue({
+      items: [snapItem],
+      used_bytes: 1024,
+      quota_bytes: 18 * (1 << 30),
+      by_kind: { snapshot: { count: 1, bytes: 1024 } },
+    });
+
+    let resolvePatch!: (res: { item: MediaItem }) => void;
+    const patchSpy = vi.spyOn(api, "patchMedia").mockImplementation(
+      () =>
+        new Promise<{ item: MediaItem }>((resolve) => {
+          resolvePatch = resolve;
+        }),
+    );
+
+    dispose = render(() => <MediaGallery cameraId="cam-1" onToast={() => {}} />, host);
+    flush();
+    await flushMicrotasks();
+    flush();
+
+    // Open rename and click explicit Cancel button
+    const renameBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Rename")!;
+    renameBtn.click();
+    flush();
+
+    const cancelBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Cancel")!;
+    expect(cancelBtn).toBeDefined();
+    cancelBtn.click();
+    flush();
+    expect(host.querySelector('input[aria-label="Edit media title"]')).toBeNull();
+    expect(patchSpy).not.toHaveBeenCalled();
+
+    // Reopen rename and trigger Enter + Save rapidly -> double-submit guard allows only one patchMedia call
+    const renameBtn2 = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Rename")!;
+    renameBtn2.click();
+    flush();
+
+    const editInput = host.querySelector<HTMLInputElement>('input[aria-label="Edit media title"]')!;
+    editInput.value = "Updated Title";
+    editInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+
+    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Save")!;
+    editInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    editInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    saveBtn.click();
+    flush();
+
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+    expect(patchSpy).toHaveBeenCalledWith("m-rename", { title: "Updated Title" });
+
+    resolvePatch({ item: { ...snapItem, title: "Updated Title" } });
+    await flushMicrotasks();
+    flush();
+    expect(host.textContent).toContain("Updated Title");
   });
 });

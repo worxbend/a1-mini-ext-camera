@@ -32,7 +32,6 @@ const sqliteTimeLayout = "2006-01-02T15:04:05.000000000Z"
 type Store struct {
 	writer *sql.DB
 	reader *sql.DB
-	dbPath string
 }
 
 func buildSQLiteDSN(dbPath, rawQuery string) (string, error) {
@@ -54,6 +53,24 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("create db directory: %w", err)
 	}
 
+	// Pre-create and restrict the live SQLite database and any existing WAL/SHM sidecars
+	// to 0600 before opening so SQLite inherits 0600 on fresh and upgraded installs.
+	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("create db file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return nil, fmt.Errorf("close db file: %w", err)
+	}
+	if err := os.Chmod(dbPath, 0o600); err != nil {
+		return nil, fmt.Errorf("chmod db file: %w", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.Chmod(dbPath+suffix, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("chmod sqlite sidecar %s: %w", suffix, err)
+		}
+	}
+
 	writerDSN, err := buildSQLiteDSN(dbPath, "_busy_timeout=5000&_journal_mode=WAL&_foreign_keys=ON&_synchronous=NORMAL&_txlock=immediate")
 	if err != nil {
 		return nil, err
@@ -70,7 +87,7 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("ping sqlite writer: %w", err)
 	}
 
-	s := &Store{writer: writer, dbPath: dbPath}
+	s := &Store{writer: writer}
 	if err := s.migrate(ctx); err != nil {
 		_ = s.Close()
 		return nil, err

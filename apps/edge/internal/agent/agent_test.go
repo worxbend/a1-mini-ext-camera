@@ -4,17 +4,25 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 
+	"github.com/worxbend/a1-mini-ext-camera/apps/edge/internal/camera"
 	"github.com/worxbend/a1-mini-ext-camera/apps/edge/internal/config"
 	"github.com/worxbend/a1-mini-ext-camera/pkg/protocol"
 )
@@ -1473,5 +1481,463 @@ func TestAgentCheckLivenessHeartbeatAndCameraPropagation(t *testing.T) {
 	cam.mu.Unlock()
 	if err := ag.CheckLiveness(); err == nil {
 		t.Fatal("expected CheckLiveness to propagate camera supervisor liveness error")
+	}
+}
+
+func writeEdgeTestScript(t *testing.T, dir, name, body string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	syscall.ForkLock.Lock()
+	err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755)
+	syscall.ForkLock.Unlock()
+	if err != nil {
+		t.Fatalf("write script %s: %v", name, err)
+	}
+	return p
+}
+
+func TestAgentWithRealSupervisorExactStreamStateSequence(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	csiLockDir := filepath.Join(dir, "csi.lock")
+	overlapFile := filepath.Join(dir, "overlap.flag")
+
+	vidBin := writeEdgeTestScript(t, dir, "fake-vid.sh", fmt.Sprintf(`
+if ! mkdir %q 2>/dev/null; then
+  echo "VID_OVERLAP" > %q
+  exit 2
+fi
+trap 'rmdir %q 2>/dev/null; exit 0' TERM INT
+sleep 60
+`, csiLockDir, overlapFile, csiLockDir))
+	ffBin := writeEdgeTestScript(t, dir, "fake-ff.sh", `sleep 60`)
+	stillBin := writeEdgeTestScript(t, dir, "fake-still.sh", `printf "FAKEJPEG"`)
+
+	var statesMu sync.Mutex
+	var states []protocol.StreamStateEvent
+	stateCh := make(chan protocol.StreamStateEvent, 64)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+
+		for {
+			_, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var env protocol.Envelope
+			if json.Unmarshal(data, &env) == nil && env.Type == protocol.TypeStreamState {
+				var st protocol.StreamStateEvent
+				if env.DecodePayload(&st) == nil {
+					statesMu.Lock()
+					states = append(states, st)
+					statesMu.Unlock()
+					stateCh <- st
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Backend.URL = srv.URL
+	cfg.Backend.Token = "a1cam_test"
+	cfg.Thermal.WarnTempC = 72.0
+	cfg.Thermal.StepDownTempC = 82.0
+
+	sup := camera.NewSupervisor(vidBin, stillBin, ffBin, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer sup.StopStream()
+
+	ag := New("test", cfg, sup, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ag.telemetryInterval = time.Hour
+	ag.pingInterval = time.Hour
+	ag.thermalHotSamples = 2
+	ag.thermalCoolSamples = 2
+	ag.thermalCooldown = 30 * time.Second
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, time.December, 20, 9, 0, 0, 0, time.UTC)
+	ag.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sessDone := make(chan struct{})
+	go func() {
+		defer close(sessDone)
+		_, _ = ag.connectAndServe(ctx)
+	}()
+
+	// Wait until WSS session is active.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		ag.mu.Lock()
+		connected := ag.conn != nil
+		ag.mu.Unlock()
+		if connected {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	readEvent := func(label string, want protocol.StreamStateEvent) {
+		t.Helper()
+		select {
+		case got := <-stateCh:
+			if got != want {
+				t.Fatalf("%s: got stream state %+v, want %+v", label, got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: timed out waiting for %+v", label, want)
+		}
+	}
+
+	// 1) Initial StartStream -> [Starting(""), Live("")]
+	start1, _ := protocol.NewEnvelope(protocol.TypeStartStream, "s1", testStartCmd("1080p15"))
+	ag.handleControlCommand(ctx, start1)
+	readEvent("initial start", protocol.StreamStateEvent{Status: protocol.StreamStatusStarting})
+	readEvent("initial live", protocol.StreamStateEvent{Status: protocol.StreamStatusLive})
+
+	// CaptureStill must be rejected while live stream owns CSI.
+	if _, err := sup.CaptureStill(ctx, protocol.CameraControls{}); !errors.Is(err, camera.ErrBusyStreaming) {
+		t.Fatalf("expected ErrBusyStreaming while live, got %v", err)
+	}
+
+	// 2) Live replacement via UpdateControls (fresh token) -> [Starting(""), Live("")] with ZERO Idle("").
+	p720, _ := protocol.PresetProfile("720p24")
+	updLive, _ := protocol.NewEnvelope(protocol.TypeUpdateControls, "u-live", protocol.UpdateControlsCommand{
+		Profile:  p720,
+		Controls: protocol.CameraControls{RotationDeg: 180, AWB: "auto"},
+	})
+	ag.handleControlCommand(ctx, updLive)
+	readEvent("replace start", protocol.StreamStateEvent{Status: protocol.StreamStatusStarting})
+	readEvent("replace live", protocol.StreamStateEvent{Status: protocol.StreamStatusLive})
+
+	// 3a) token_refresh via thermal step-down -> ONLY [Idle("token_refresh")] (no intermediate Idle("")).
+	advance(4*time.Minute + time.Second)
+	ag.checkThermalGuardrail(ctx, protocol.PiTelemetry{CPUTempC: 85.0})
+	ag.checkThermalGuardrail(ctx, protocol.PiTelemetry{CPUTempC: 85.0})
+	readEvent("thermal step-down token_refresh", protocol.StreamStateEvent{Status: protocol.StreamStatusIdle, Detail: "token_refresh"})
+
+	// Fresh StartStream after thermal step-down token_refresh -> [Starting(""), Live("")].
+	start2, _ := protocol.NewEnvelope(protocol.TypeStartStream, "s2", testStartCmd("1080p15"))
+	ag.handleControlCommand(ctx, start2)
+	readEvent("post step-down start", protocol.StreamStateEvent{Status: protocol.StreamStatusStarting})
+	readEvent("post step-down live", protocol.StreamStateEvent{Status: protocol.StreamStatusLive})
+
+	// 3b) token_refresh via live update_controls -> ONLY [Idle("token_refresh")] (no intermediate Idle("")).
+	advance(4*time.Minute + time.Second)
+	updExpired, _ := protocol.NewEnvelope(protocol.TypeUpdateControls, "u-exp", protocol.UpdateControlsCommand{
+		Profile:  p720,
+		Controls: protocol.CameraControls{RotationDeg: 0, AWB: "auto"},
+	})
+	ag.handleControlCommand(ctx, updExpired)
+	readEvent("update_controls token_refresh", protocol.StreamStateEvent{Status: protocol.StreamStatusIdle, Detail: "token_refresh"})
+
+	// Fresh StartStream after update_controls token_refresh -> [Starting(""), Live("")].
+	start3, _ := protocol.NewEnvelope(protocol.TypeStartStream, "s3", testStartCmd("1080p15"))
+	ag.handleControlCommand(ctx, start3)
+	readEvent("post update_controls start", protocol.StreamStateEvent{Status: protocol.StreamStatusStarting})
+	readEvent("post update_controls live", protocol.StreamStateEvent{Status: protocol.StreamStatusLive})
+
+	// 3c) token_refresh via thermal recovery -> ONLY [Idle("token_refresh")] (no intermediate Idle("")).
+	advance(4*time.Minute + time.Second)
+	ag.checkThermalGuardrail(ctx, protocol.PiTelemetry{CPUTempC: 65.0})
+	ag.checkThermalGuardrail(ctx, protocol.PiTelemetry{CPUTempC: 65.0})
+	readEvent("thermal recovery token_refresh", protocol.StreamStateEvent{Status: protocol.StreamStatusIdle, Detail: "token_refresh"})
+
+	// Fresh StartStream after recovery token_refresh -> [Starting(""), Live("")].
+	start4, _ := protocol.NewEnvelope(protocol.TypeStartStream, "s4", testStartCmd("1080p15"))
+	ag.handleControlCommand(ctx, start4)
+	readEvent("post recovery start", protocol.StreamStateEvent{Status: protocol.StreamStatusStarting})
+	readEvent("post recovery live", protocol.StreamStateEvent{Status: protocol.StreamStatusLive})
+
+	// 4) TypeStopStream while live -> single [Idle("")], zero duplicate Idle("").
+	stopEnv1, _ := protocol.NewEnvelope(protocol.TypeStopStream, "stop-1", nil)
+	ag.handleControlCommand(ctx, stopEnv1)
+	readEvent("stop while live", protocol.StreamStateEvent{Status: protocol.StreamStatusIdle})
+
+	select {
+	case extra := <-stateCh:
+		t.Fatalf("unexpected duplicate stream state event after TypeStopStream: %+v", extra)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// CaptureStill must succeed immediately once CSI is released.
+	img, err := sup.CaptureStill(ctx, protocol.CameraControls{})
+	if err != nil || string(img) != "FAKEJPEG" {
+		t.Fatalf("expected CaptureStill to succeed after stop_stream, got err=%v payload=%q", err, string(img))
+	}
+
+	// 5) TypeStopStream while already idle -> still emits a single [Idle("")].
+	stopEnv2, _ := protocol.NewEnvelope(protocol.TypeStopStream, "stop-2", nil)
+	ag.handleControlCommand(ctx, stopEnv2)
+	readEvent("stop while idle", protocol.StreamStateEvent{Status: protocol.StreamStatusIdle})
+
+	cancel()
+	<-sessDone
+
+	if raw, err := os.ReadFile(overlapFile); err == nil {
+		t.Fatalf("CSI overlap detected (Invariant #1 violated): %s", string(raw))
+	}
+
+	wantSeq := []protocol.StreamStateEvent{
+		{Status: protocol.StreamStatusStarting},
+		{Status: protocol.StreamStatusLive},
+		{Status: protocol.StreamStatusStarting},
+		{Status: protocol.StreamStatusLive},
+		{Status: protocol.StreamStatusIdle, Detail: "token_refresh"},
+		{Status: protocol.StreamStatusStarting},
+		{Status: protocol.StreamStatusLive},
+		{Status: protocol.StreamStatusIdle, Detail: "token_refresh"},
+		{Status: protocol.StreamStatusStarting},
+		{Status: protocol.StreamStatusLive},
+		{Status: protocol.StreamStatusIdle, Detail: "token_refresh"},
+		{Status: protocol.StreamStatusStarting},
+		{Status: protocol.StreamStatusLive},
+		{Status: protocol.StreamStatusIdle},
+		{Status: protocol.StreamStatusIdle},
+	}
+
+	statesMu.Lock()
+	defer statesMu.Unlock()
+	if !slices.Equal(states, wantSeq) {
+		t.Fatalf("exact StreamStateEvent sequence mismatch:\ngot:  %+v\nwant: %+v", states, wantSeq)
+	}
+}
+
+func TestAgentCheckLivenessLockFreeAndMonotonicClock(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	ag := New("test", cfg, &fakeCamera{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ag.livenessMaxAge = 20 * time.Second
+
+	// Default time.Now() preserves Go's monotonic clock reading inside atomic.Pointer[time.Time].
+	ag.touchHeartbeat()
+	stored := ag.lastHeartbeat.Load()
+	if stored == nil {
+		t.Fatal("expected lastHeartbeat to be non-nil after touchHeartbeat")
+	}
+	if !strings.Contains(stored.String(), " m=") {
+		t.Fatalf("expected lastHeartbeat to preserve Go monotonic reading, got %q", stored.String())
+	}
+
+	// Lock-free CheckLiveness must never block even while mu and streamMu are both held.
+	ag.streamMu.Lock()
+	ag.mu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		done <- ag.CheckLiveness()
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			ag.mu.Unlock()
+			ag.streamMu.Unlock()
+			t.Fatalf("expected healthy lock-free CheckLiveness, got %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		ag.mu.Unlock()
+		ag.streamMu.Unlock()
+		t.Fatal("CheckLiveness blocked while mu/streamMu were held")
+	}
+	ag.mu.Unlock()
+	ag.streamMu.Unlock()
+
+	// Verify monotonic-preserving progression and backward wall-clock safety.
+	base := time.Now()
+	var clockMu sync.Mutex
+	cur := base
+	ag.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return cur
+	}
+	ag.touchHeartbeat()
+
+	// Simulated backward clock step -> negative elapsed age -> healthy.
+	clockMu.Lock()
+	cur = base.Add(-5 * time.Minute)
+	clockMu.Unlock()
+	if err := ag.CheckLiveness(); err != nil {
+		t.Fatalf("expected healthy on backward clock delta, got %v", err)
+	}
+
+	// Forward advance past livenessMaxAge -> error.
+	clockMu.Lock()
+	cur = base.Add(21 * time.Second)
+	clockMu.Unlock()
+	if err := ag.CheckLiveness(); err == nil {
+		t.Fatal("expected CheckLiveness error when elapsed monotonic duration exceeds limit")
+	}
+}
+
+func TestConcurrentSendPrinterStateNeverOvertakesHello(t *testing.T) {
+	t.Parallel()
+
+	const wantSessions = 6
+	firstTypes := make(chan protocol.MessageType, wantSessions*2)
+	var sessionCount atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+
+		// Read the very first frame on this session.
+		_, data, err := conn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		var env protocol.Envelope
+		if err := json.Unmarshal(data, &env); err != nil {
+			return
+		}
+		firstTypes <- env.Type
+
+		// Drain a couple more frames so concurrent SendPrinterState writes can succeed, then force reconnect.
+		for range 3 {
+			readCtx, cancel := context.WithTimeout(r.Context(), 100*time.Millisecond)
+			_, _, err := conn.Read(readCtx)
+			cancel()
+			if err != nil {
+				break
+			}
+		}
+		sessionCount.Add(1)
+		_ = conn.Close(websocket.StatusGoingAway, "cycle session")
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Backend.URL = srv.URL
+	cfg.Backend.Token = "a1cam_test"
+	cfg.Printer.Enabled = true
+
+	ag := New("test", cfg, &fakeCamera{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ag.baseBackoff = 5 * time.Millisecond
+	ag.maxBackoff = 15 * time.Millisecond
+	ag.telemetryInterval = time.Hour
+	ag.pingInterval = time.Hour
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Continuously spam SendPrinterState from multiple goroutines across every connect/reconnect.
+	var spamWG sync.WaitGroup
+	for g := range 4 {
+		spamWG.Add(1)
+		go func(worker int) {
+			defer spamWG.Done()
+			layer := 1
+			for ctx.Err() == nil {
+				ag.SendPrinterState(protocol.PrinterState{
+					Connected:   true,
+					GCodeState:  "RUNNING",
+					SubtaskName: fmt.Sprintf("worker-%d.3mf", worker),
+					LayerNum:    layer,
+					UpdatedAt:   time.Now().UTC(),
+				})
+				layer++
+				time.Sleep(time.Millisecond)
+			}
+		}(g)
+	}
+
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		ag.Run(ctx)
+	}()
+
+	for i := range wantSessions {
+		select {
+		case got := <-firstTypes:
+			if got != protocol.TypeHello {
+				cancel()
+				spamWG.Wait()
+				<-runDone
+				t.Fatalf("session %d first frame = %q, want %q", i+1, got, protocol.TypeHello)
+			}
+		case <-ctx.Done():
+			spamWG.Wait()
+			<-runDone
+			t.Fatalf("timed out waiting for session %d (completed=%d)", i+1, sessionCount.Load())
+		}
+	}
+
+	cancel()
+	spamWG.Wait()
+	<-runDone
+}
+
+func TestUploadFrameReusesKeepAliveConnection(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	remoteAddrs := make(map[string]int)
+	var newConns atomic.Int32
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		remoteAddrs[r.RemoteAddr]++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"status":"uploaded","media_id":"snap-123"}`))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Backend.URL = srv.URL
+	cfg.Backend.Token = "a1cam_test"
+
+	ag := New("test", cfg, &fakeCamera{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	// Use an isolated transport with MaxConnsPerHost=1 so back-to-back calls wait for
+	// readLoop to return the drained connection to the idle pool instead of racing a new dial.
+	// If uploadFrame fails to drain 2xx bodies, net/http tears down the connection and dials
+	// a brand new TCP socket on every upload (causing distinctAddrs == uploads and newConns == uploads).
+	tr := &http.Transport{MaxConnsPerHost: 1}
+	ag.httpClient = &http.Client{Timeout: 15 * time.Second, Transport: tr}
+	defer tr.CloseIdleConnections()
+
+	const uploads = 5
+	for i := range uploads {
+		if err := ag.uploadFrame(context.Background(), fmt.Sprintf("tok-%d", i), []byte("fake-jpeg-payload")); err != nil {
+			t.Fatalf("uploadFrame %d failed: %v", i, err)
+		}
+	}
+
+	mu.Lock()
+	distinctAddrs := len(remoteAddrs)
+	mu.Unlock()
+	if distinctAddrs != 1 {
+		t.Fatalf("expected all %d uploads to reuse 1 TCP connection, saw %d distinct remote addrs: %v", uploads, distinctAddrs, remoteAddrs)
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 StateNew connection across %d uploads, got %d", uploads, got)
 	}
 }

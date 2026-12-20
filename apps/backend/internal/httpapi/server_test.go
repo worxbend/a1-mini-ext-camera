@@ -22,6 +22,7 @@ import (
 	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/config"
 	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/hub"
 	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/media"
+	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/mediamtx"
 	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/storage"
 	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/store"
 	"github.com/worxbend/a1-mini-ext-camera/pkg/protocol"
@@ -1326,5 +1327,338 @@ func TestMediaProxyErrorHeadersHEADEmptyBodyIMSRangesAndSanitizedDelete(t *testi
 	}
 	if !strings.Contains(delRec.Body.String(), "delete media failed") {
 		t.Fatalf("expected sanitized delete media error, got %s", delRec.Body.String())
+	}
+}
+
+func TestLoginEmptyPasswordFastFailAndInternalPeerForwardingRejection(t *testing.T) {
+	t.Parallel()
+
+	env := newTestEnv(t)
+
+	// 1. Empty password / empty username / >1024-byte password fail fast with 401
+	// for both existing ("admin") and unknown ("ghost") users without running Argon2id.
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"existing user empty password", `{"username":"admin","password":""}`},
+		{"unknown user empty password", `{"username":"ghost","password":""}`},
+		{"empty username", `{"username":"   ","password":"some-password"}`},
+		{"overlong password existing user", `{"username":"admin","password":"` + strings.Repeat("a", 1025) + `"}`},
+		{"overlong password unknown user", `{"username":"ghost","password":"` + strings.Repeat("a", 1025) + `"}`},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(tc.body))
+			req.RemoteAddr = "198.51.100." + string(rune('1'+i)) + ":9999"
+			rec := httptest.NewRecorder()
+			env.srv.ServeHTTP(rec, req)
+			elapsed := time.Since(start)
+			if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "invalid username or password") {
+				t.Fatalf("got code=%d body=%s", rec.Code, rec.Body.String())
+			}
+			// Argon2id (m=65536, t=3) takes tens of ms; fast-fail should complete well under 15ms.
+			if elapsed > 50*time.Millisecond {
+				t.Fatalf("expected fast-fail without Argon2id, took %s", elapsed)
+			}
+		})
+	}
+
+	// 2. /internal/mediamtx/auth rejects proxy forwarding headers even from loopback/private peers,
+	// and rejects public IPs even if listed in TrustedProxies.
+	env.srv.deps.Config.TrustedProxies = append(env.srv.deps.Config.TrustedProxies, netip.MustParsePrefix("203.0.113.0/24"))
+	playTok := env.tokens.MintPlaybackToken("cam1", "cam_test", time.Minute)
+	validBody := `{"action":"read","path":"cam_test","protocol":"webrtc","token":"` + playTok + `"}`
+
+	rejectCases := []struct {
+		name   string
+		remote string
+		hdrKey string
+		hdrVal string
+	}{
+		{"loopback with X-Forwarded-For", "127.0.0.1:9999", "X-Forwarded-For", "198.51.100.1"},
+		{"private with Forwarded", "172.18.0.2:9999", "Forwarded", "for=198.51.100.1"},
+		{"loopback with X-Forwarded-Host", "127.0.0.1:9999", "X-Forwarded-Host", "cam.example.com"},
+		{"public IP in TrustedProxies", "203.0.113.10:9999", "", ""},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/internal/mediamtx/auth", strings.NewReader(validBody))
+			req.RemoteAddr = tc.remote
+			if tc.hdrKey != "" {
+				req.Header.Set(tc.hdrKey, tc.hdrVal)
+			}
+			rec := httptest.NewRecorder()
+			env.srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s: got %d, want 403", tc.name, rec.Code)
+			}
+		})
+	}
+}
+
+type failingSnapshotTranscoder struct {
+	err error
+}
+
+func (f *failingSnapshotTranscoder) ExtractRTSPFrame(context.Context, string) ([]byte, error) {
+	return nil, f.err
+}
+func (f *failingSnapshotTranscoder) GenerateThumbnail(context.Context, string, string) error {
+	return nil
+}
+func (f *failingSnapshotTranscoder) AssembleTimelapse(context.Context, string, string, int, int) error {
+	return nil
+}
+func (f *failingSnapshotTranscoder) ApplyRotationMetadata(context.Context, string, string, int) error {
+	return nil
+}
+
+func TestSanitizedSnapshotRecordingErrorsAndAlertChannelStrictNestedConfig(t *testing.T) {
+	t.Parallel()
+
+	env := newTestEnv(t)
+	cookie := loginSession(t, env.srv, "admin", "test-admin-password")
+	ctx := context.Background()
+
+	cam, err := env.st.CreateCamera(ctx, "Err Cam", "err-cam", "hash-err")
+	if err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+
+	// 1. Offline camera returns safe domain error "camera is offline".
+	rec := doAuthReq(env.srv, cookie, http.MethodPost, "/api/v1/cameras/"+cam.ID+"/snapshot", "")
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "camera is offline") {
+		t.Fatalf("offline snapshot = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Streaming camera with raw ffmpeg/OCI error -> sanitized "snapshot capture failed" with zero secret leakage.
+	sessID := env.hub.RegisterEdge(cam, &fakeEdge{})
+	liveEnv, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{Status: protocol.StreamStatusLive})
+	env.hub.HandleEdgeEnvelope(cam.ID, sessID, liveEnv)
+
+	failMgr := media.NewManager(media.Options{
+		Store:      env.st,
+		MediaStore: env.ms,
+		Hub:        env.hub,
+		Tokens:     env.tokens,
+		Transcoder: &failingSnapshotTranscoder{err: errors.New("ffmpeg rtsp://internal:RAW_MTX_SECRET@mediamtx:8554 failed oci bucket=secretbucket")},
+		StagingDir: t.TempDir(),
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = failMgr.Shutdown(shutCtx)
+	})
+	env.srv.deps.Media = failMgr
+
+	rec = doAuthReq(env.srv, cookie, http.MethodPost, "/api/v1/cameras/"+cam.ID+"/snapshot", "")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("failing snapshot = %d, want 502", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "RAW_MTX_SECRET") || strings.Contains(rec.Body.String(), "secretbucket") {
+		t.Fatalf("snapshot error leaked internal details: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "snapshot capture failed") {
+		t.Fatalf("expected sanitized snapshot error, got %s", rec.Body.String())
+	}
+
+	// 3. setRecording with failing MediaMTX API -> sanitized "failed to update recording state".
+	badMTX := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("internal mediamtx secret stacktrace"))
+	}))
+	defer badMTX.Close()
+	env.srv.deps.MediaMTX = mediamtx.NewClient(badMTX.URL, "MTX_INTERNAL_TOK")
+
+	rec = doAuthReq(env.srv, cookie, http.MethodPost, "/api/v1/cameras/"+cam.ID+"/recording/start", "")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("failing recording start = %d, want 502", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "MTX_INTERNAL_TOK") || strings.Contains(rec.Body.String(), "stacktrace") || strings.Contains(rec.Body.String(), badMTX.URL) {
+		t.Fatalf("recording error leaked MediaMTX details: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "failed to update recording state") {
+		t.Fatalf("expected sanitized recording error, got %s", rec.Body.String())
+	}
+
+	// 4. POST and PATCH alert channels reject unknown nested config keys with 400.
+	if r := doAuthReq(env.srv, cookie, http.MethodPost, "/api/v1/alerts/channels", `{
+		"kind":"webhook","name":"Bad Nested","config":{"url":"https://hooks.example.com/a1","extra_nested":true}
+	}`); r.Code != http.StatusBadRequest {
+		t.Fatalf("POST alert channel with unknown nested key = %d, want 400", r.Code)
+	}
+	okCh := doAuthReq(env.srv, cookie, http.MethodPost, "/api/v1/alerts/channels", `{
+		"kind":"webhook","name":"Valid Hook","config":{"url":"https://hooks.example.com/a1"}
+	}`)
+	if okCh.Code != http.StatusCreated {
+		t.Fatalf("POST valid alert channel = %d: %s", okCh.Code, okCh.Body.String())
+	}
+	var chResp struct {
+		Channel protocol.AlertChannelView `json:"channel"`
+	}
+	_ = json.Unmarshal(okCh.Body.Bytes(), &chResp)
+	if r := doAuthReq(env.srv, cookie, http.MethodPatch, "/api/v1/alerts/channels/"+chResp.Channel.ID, `{
+		"config":{"url":"https://hooks.example.com/a2","unknown_nested":123}
+	}`); r.Code != http.StatusBadRequest {
+		t.Fatalf("PATCH alert channel with unknown nested key = %d, want 400", r.Code)
+	}
+}
+
+func TestMediaProxyZeroWasted416CallsRangeIfRangeMultiINMHeadAndDownload(t *testing.T) {
+	t.Parallel()
+
+	env := newTestEnv(t)
+	cookie := loginSession(t, env.srv, "admin", "test-admin-password")
+	ctx := context.Background()
+
+	cam, _ := env.st.CreateCamera(ctx, "EdgeRange Cam", "edgerange-cam", "h-er")
+	videoKey := "cameras/edgerange-cam/timelapses/2026/12/v.mp4"
+	thumbKey := "cameras/edgerange-cam/timelapses/2026/12/v.jpg"
+	videoContent := []byte("0123456789abcdef") // 16 bytes
+	thumbContent := []byte("thumb")            // 5 bytes
+
+	_ = env.ms.Put(ctx, videoKey, bytes.NewReader(videoContent), int64(len(videoContent)), "video/mp4")
+	_ = env.ms.Put(ctx, thumbKey, bytes.NewReader(thumbContent), int64(len(thumbContent)), "image/jpeg")
+
+	item, err := env.st.CreateMediaItem(ctx, store.MediaItem{
+		CameraID: cam.ID, Kind: "timelapse", Title: "Clip",
+		ObjectKey: videoKey, ThumbKey: thumbKey,
+		ContentType: "video/mp4", SizeBytes: int64(len(videoContent)),
+		CreatedAt: time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatalf("CreateMediaItem: %v", err)
+	}
+	fileURL := "/api/v1/media/" + item.ID + "/file"
+	thumbURL := "/api/v1/media/" + item.ID + "/thumb"
+	fileETag := `"` + item.ID + `-file"`
+	lastMod := item.CreatedAt.UTC().Truncate(time.Second)
+
+	// 1. Out-of-bounds file range short-circuits locally with ZERO GetRange and ZERO Head calls!
+	env.ms.headCalls.Store(0)
+	env.ms.getRangeCalls.Store(0)
+	req := httptest.NewRequest(http.MethodGet, fileURL, nil)
+	req.AddCookie(cookie)
+	req.Header.Set("Range", "bytes=16-20")
+	rec := httptest.NewRecorder()
+	env.srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestedRangeNotSatisfiable || rec.Header().Get("Content-Range") != "bytes */16" {
+		t.Fatalf("out-of-bounds file range: code=%d cr=%q", rec.Code, rec.Header().Get("Content-Range"))
+	}
+	if env.ms.headCalls.Load() != 0 || env.ms.getRangeCalls.Load() != 0 {
+		t.Fatalf("out-of-bounds file range should make 0 storage calls, got head=%d getRange=%d", env.ms.headCalls.Load(), env.ms.getRangeCalls.Load())
+	}
+
+	// 2. Thumbnail 416 uses RangeNotSatisfiableError.TotalSize (5) with ZERO Head calls!
+	env.ms.headCalls.Store(0)
+	env.ms.getRangeCalls.Store(0)
+	req = httptest.NewRequest(http.MethodGet, thumbURL, nil)
+	req.AddCookie(cookie)
+	req.Header.Set("Range", "bytes=50-60")
+	rec = httptest.NewRecorder()
+	env.srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestedRangeNotSatisfiable || rec.Header().Get("Content-Range") != "bytes */5" {
+		t.Fatalf("thumb 416: code=%d cr=%q", rec.Code, rec.Header().Get("Content-Range"))
+	}
+	if env.ms.headCalls.Load() != 0 || env.ms.getRangeCalls.Load() != 1 {
+		t.Fatalf("thumb 416 should skip Head using TotalSize: head=%d getRange=%d", env.ms.headCalls.Load(), env.ms.getRangeCalls.Load())
+	}
+
+	// 3. Multi-header If-None-Match returns 304 with ZERO storage calls.
+	env.ms.headCalls.Store(0)
+	env.ms.getRangeCalls.Store(0)
+	req = httptest.NewRequest(http.MethodGet, fileURL, nil)
+	req.AddCookie(cookie)
+	req.Header.Add("If-None-Match", `"other-etag"`)
+	req.Header.Add("If-None-Match", fileETag)
+	rec = httptest.NewRecorder()
+	env.srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotModified {
+		t.Fatalf("multi-header If-None-Match = %d, want 304", rec.Code)
+	}
+	if env.ms.headCalls.Load() != 0 || env.ms.getRangeCalls.Load() != 0 {
+		t.Fatalf("multi-header INM 304 made storage calls: head=%d getRange=%d", env.ms.headCalls.Load(), env.ms.getRangeCalls.Load())
+	}
+
+	// 4. Internal whitespace Range and zero-suffix Range return 416.
+	for _, bad := range []string{"bytes=0 - 5", "bytes=- 4", "bytes=-0"} {
+		req = httptest.NewRequest(http.MethodGet, fileURL, nil)
+		req.AddCookie(cookie)
+		req.Header.Set("Range", bad)
+		rec = httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestedRangeNotSatisfiable {
+			t.Fatalf("Range %q = %d, want 416", bad, rec.Code)
+		}
+	}
+
+	// 5. Open-ended "bytes=4-" returns 206 with bytes 4..15.
+	req = httptest.NewRequest(http.MethodGet, fileURL, nil)
+	req.AddCookie(cookie)
+	req.Header.Set("Range", "bytes=4-")
+	rec = httptest.NewRecorder()
+	env.srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusPartialContent || rec.Body.String() != "456789abcdef" || rec.Header().Get("Content-Range") != "bytes 4-15/16" {
+		t.Fatalf("open-ended range: code=%d body=%q cr=%q", rec.Code, rec.Body.String(), rec.Header().Get("Content-Range"))
+	}
+
+	// 6. If-Range matrix: strong ETag, weak ETag, matching HTTP-date, mismatching HTTP-date.
+	ifRangeCases := []struct {
+		name     string
+		ifRange  string
+		wantCode int
+		wantBody string
+	}{
+		{"strong ETag matches", fileETag, http.StatusPartialContent, "0123"},
+		{"weak ETag never matches", "W/" + fileETag, http.StatusOK, string(videoContent)},
+		{"matching HTTP-date", lastMod.Format(http.TimeFormat), http.StatusPartialContent, "0123"},
+		{"mismatching HTTP-date", lastMod.Add(-time.Minute).Format(http.TimeFormat), http.StatusOK, string(videoContent)},
+	}
+	for _, tc := range ifRangeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, fileURL, nil)
+			req.AddCookie(cookie)
+			req.Header.Set("Range", "bytes=0-3")
+			req.Header.Set("If-Range", tc.ifRange)
+			rec := httptest.NewRecorder()
+			env.srv.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode || rec.Body.String() != tc.wantBody {
+				t.Fatalf("If-Range=%q: got code=%d body=%q, want code=%d body=%q", tc.ifRange, rec.Code, rec.Body.String(), tc.wantCode, tc.wantBody)
+			}
+		})
+	}
+
+	// 7. HEAD + Range returns 200 OK full Content-Length with empty body; HEAD + If-None-Match returns 304 with 0 storage calls.
+	req = httptest.NewRequest(http.MethodHead, fileURL, nil)
+	req.AddCookie(cookie)
+	req.Header.Set("Range", "bytes=0-3")
+	rec = httptest.NewRecorder()
+	env.srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.Len() != 0 || rec.Header().Get("Content-Length") != "16" {
+		t.Fatalf("HEAD+Range: code=%d bodyLen=%d cl=%q", rec.Code, rec.Body.Len(), rec.Header().Get("Content-Length"))
+	}
+
+	env.ms.headCalls.Store(0)
+	env.ms.getRangeCalls.Store(0)
+	req = httptest.NewRequest(http.MethodHead, fileURL, nil)
+	req.AddCookie(cookie)
+	req.Header.Set("If-None-Match", fileETag)
+	rec = httptest.NewRecorder()
+	env.srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 || env.ms.headCalls.Load() != 0 {
+		t.Fatalf("HEAD+INM: code=%d bodyLen=%d headCalls=%d", rec.Code, rec.Body.Len(), env.ms.headCalls.Load())
+	}
+
+	// 8. ?download=1 sets Content-Disposition attachment filename for mp4 and jpg.
+	rec = doAuthReq(env.srv, cookie, http.MethodGet, fileURL+"?download=1", "")
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Disposition") != `attachment; filename="`+item.ID+`.mp4"` {
+		t.Fatalf("mp4 ?download=1: code=%d cd=%q", rec.Code, rec.Header().Get("Content-Disposition"))
+	}
+	rec = doAuthReq(env.srv, cookie, http.MethodGet, thumbURL+"?download=1", "")
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Disposition") != `attachment; filename="`+item.ID+`.jpg"` {
+		t.Fatalf("jpg ?download=1: code=%d cd=%q", rec.Code, rec.Header().Get("Content-Disposition"))
 	}
 }

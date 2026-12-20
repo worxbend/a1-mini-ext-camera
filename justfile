@@ -28,6 +28,14 @@ lint-go:
         (cd "${mod}" && golangci-lint run --config ../../.golangci.yml ./...); \
     done
 
+# Run golangci-lint v2.11.4 via Docker across all workspace modules (matches CI)
+lint-go-docker:
+    docker run --rm \
+        -v "{{justfile_directory()}}:/src:ro" \
+        -w /src \
+        golangci/golangci-lint:v2.11.4 \
+        sh -eu -c 'for mod in pkg/protocol apps/backend apps/edge; do echo "==> golangci-lint ${mod}"; (cd "${mod}" && golangci-lint run --config ../../.golangci.yml ./...); done'
+
 # Run Go unit tests with race detector across all workspace modules
 test-go:
     go test -race ./pkg/protocol/... ./apps/backend/... ./apps/edge/...

@@ -86,7 +86,7 @@ jobs:
       - run: pnpm build
 
   deploy-checks:
-    name: Deployment configs (OCI Compose, Caddyfile & Pi script)
+    name: Deployment configs (OCI Compose, Caddyfile, MediaMTX & Pi script)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -98,6 +98,27 @@ jobs:
             -e A1CAM_DOMAIN=cam.example.com \
             -v "${PWD}/deploy/oci/Caddyfile:/etc/caddy/Caddyfile:ro" \
             caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+      - name: Validate OCI MediaMTX config
+        run: |
+          set -euo pipefail
+          cid="$(docker run -d \
+            --user 10001:10001 \
+            -e MTX_WEBRTCADDITIONALHOSTS=cam.example.com \
+            -e MTX_PATHDEFAULTS_SRTPUBLISHPASSPHRASE=ci-smoke-test-passphrase-1234 \
+            -e MTX_LOGLEVEL=info \
+            -v "${PWD}/deploy/oci/mediamtx.yml:/mediamtx.yml:ro" \
+            bluenviron/mediamtx:1.22.1)"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          sleep 2
+          running="$(docker inspect -f '{{.State.Running}}' "$cid")"
+          logs="$(docker logs "$cid" 2>&1)"
+          printf '%s\n' "$logs"
+          test "$running" = "true"
+          grep -q 'configuration loaded from /mediamtx.yml' <<< "$logs"
+          if grep -Eq '\b(WAR|ERR)\b' <<< "$logs"; then
+            echo "MediaMTX emitted WAR/ERR log lines during startup" >&2
+            exit 1
+          fi
       - name: Validate Pi install script syntax & shellcheck
         run: |
           bash -n deploy/pi/install.sh

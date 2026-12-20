@@ -2,18 +2,9 @@
 	format filter {
 		wrap json
 		fields {
-			request>uri query {
-				replace token REDACTED
-				replace jwt REDACTED
-			}
-			request>headers>Referer query {
-				replace token REDACTED
-				replace jwt REDACTED
-			}
-			resp_headers>Location query {
-				replace token REDACTED
-				replace jwt REDACTED
-			}
+			request>uri regexp `(?i)([?&](?:token|jwt|access_token|password|secret|key|code)=)[^&#]*` "${1}REDACTED"
+			request>headers>Referer regexp `(?i)([?&](?:token|jwt|access_token|password|secret|key|code)=)[^&#]*` "${1}REDACTED"
+			resp_headers>Location regexp `(?i)([?&](?:token|jwt|access_token|password|secret|key|code)=)[^&#]*` "${1}REDACTED"
 			request>headers>Authorization delete
 			request>headers>Cookie delete
 			request>headers>X-Upload-Token delete

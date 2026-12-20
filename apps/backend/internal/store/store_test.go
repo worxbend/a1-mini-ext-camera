@@ -493,16 +493,18 @@ func TestStoreAlertRulesCRUDAndScanCameraError(t *testing.T) {
 		t.Fatalf("expected ErrNotFound updating missing rule, got %v", err)
 	}
 
-	// Corrupt profile_json in cameras table must return an error from scanCamera.
-	cam, err := st.CreateCamera(ctx, "Corrupt Test", "corrupt-cam", "tok-corrupt")
-	if err != nil {
-		t.Fatalf("CreateCamera: %v", err)
-	}
-	if _, err := st.writer.ExecContext(ctx, `UPDATE cameras SET profile_json = '{not-json' WHERE id = ?`, cam.ID); err != nil {
-		t.Fatalf("corrupt profile_json: %v", err)
-	}
-	if _, err := st.GetCamera(ctx, cam.ID); err == nil {
-		t.Fatal("expected scanCamera to propagate json.Unmarshal error")
+	// Corrupt profile_json, controls_json, and timelapse_config_json in cameras table must return errors from scanCamera.
+	for _, col := range []string{"profile_json", "controls_json", "timelapse_config_json"} {
+		cam, err := st.CreateCamera(ctx, "Corrupt "+col, "corrupt-"+strings.TrimSuffix(col, "_json"), "tok-"+col)
+		if err != nil {
+			t.Fatalf("CreateCamera (%s): %v", col, err)
+		}
+		if _, err := st.writer.ExecContext(ctx, fmt.Sprintf(`UPDATE cameras SET %s = '{not-json' WHERE id = ?`, col), cam.ID); err != nil {
+			t.Fatalf("corrupt %s: %v", col, err)
+		}
+		if _, err := st.GetCamera(ctx, cam.ID); err == nil {
+			t.Fatalf("expected scanCamera to propagate json.Unmarshal error for corrupt %s", col)
+		}
 	}
 }
 
@@ -575,7 +577,7 @@ func TestRestoreZstdOverDirtyWALAndRejectsCorruptFiles(t *testing.T) {
 	}
 	corruptPagesBackup := writeZstdFile("corrupt-pages.zst", corruptSQLite)
 	if err := RestoreZstd(corruptPagesBackup, dbPath); err == nil {
-		t.Fatal("expected RestoreZstd to reject corrupt SQLite pages via quick_check")
+		t.Fatal("expected RestoreZstd to reject corrupt SQLite pages via integrity_check")
 	}
 
 	rawCorruptZst := filepath.Join(dir, "bad-zstd.zst")
@@ -1031,7 +1033,7 @@ func TestStoreCRUDFiltersPruneAndNormalizeSlug(t *testing.T) {
 	if err := st.UpdateCamera(ctx, cam1); err != nil {
 		t.Fatalf("UpdateCamera: %v", err)
 	}
-	if err := st.UpdateCamera(ctx, Camera{ID: "missing"}); !errors.Is(err, ErrNotFound) {
+	if err := st.UpdateCamera(ctx, Camera{ID: "missing", Name: "Missing"}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound updating missing camera, got %v", err)
 	}
 	if err := st.UpdateCameraTokenHash(ctx, cam1.ID, "hash-a-rotated"); err != nil {
@@ -1122,5 +1124,428 @@ func TestStoreCRUDFiltersPruneAndNormalizeSlug(t *testing.T) {
 	remEvs, err := st.ListAlertEvents(ctx, 10)
 	if err != nil || len(remEvs) != 1 || remEvs[0].Message != "new" {
 		t.Fatalf("remaining alert events after prune = %+v err=%v", remEvs, err)
+	}
+}
+
+func TestStoreOpenEnforces0600PermissionsAndRestoreRejectsBrokenFKAndForeignSchema(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	// 1. Fresh DB: dbPath, -wal, and -shm must have 0600 permissions after Open().
+	freshDir := t.TempDir()
+	freshPath := filepath.Join(freshDir, "fresh.db")
+	st, err := Open(ctx, freshPath)
+	if err != nil {
+		t.Fatalf("Open fresh db: %v", err)
+	}
+	if _, err := st.CreateCamera(ctx, "Perm Check", "perm-check", "tok-perm-check"); err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+	for _, p := range []string{freshPath, freshPath + "-wal", freshPath + "-shm"} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("stat %s: %v", p, err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("fresh %s mode = %04o, want 0600", filepath.Base(p), perm)
+		}
+	}
+	_ = st.Close()
+
+	// 2. Upgraded install: loosen permissions on dbPath, -wal, -shm to 0644 and verify Open() tightens all to 0600.
+	if err := os.Chmod(freshPath, 0o644); err != nil {
+		t.Fatalf("chmod db 0644: %v", err)
+	}
+	if err := os.WriteFile(freshPath+"-wal", nil, 0o644); err != nil {
+		t.Fatalf("write loose wal: %v", err)
+	}
+	if err := os.WriteFile(freshPath+"-shm", nil, 0o644); err != nil {
+		t.Fatalf("write loose shm: %v", err)
+	}
+	_ = os.Chmod(freshPath+"-wal", 0o644)
+	_ = os.Chmod(freshPath+"-shm", 0o644)
+
+	stUpgraded, err := Open(ctx, freshPath)
+	if err != nil {
+		t.Fatalf("Open upgraded db: %v", err)
+	}
+	defer func() { _ = stUpgraded.Close() }()
+	for _, p := range []string{freshPath, freshPath + "-wal", freshPath + "-shm"} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("stat upgraded %s: %v", p, err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("upgraded %s mode = %04o, want 0600", filepath.Base(p), perm)
+		}
+	}
+
+	compressFile := func(srcSQLite, dstZst string) {
+		t.Helper()
+		raw, err := os.ReadFile(srcSQLite)
+		if err != nil {
+			t.Fatalf("read %s: %v", srcSQLite, err)
+		}
+		f, err := os.Create(dstZst)
+		if err != nil {
+			t.Fatalf("create %s: %v", dstZst, err)
+		}
+		enc, err := zstd.NewWriter(f)
+		if err != nil {
+			_ = f.Close()
+			t.Fatalf("zstd.NewWriter: %v", err)
+		}
+		if _, err := enc.Write(raw); err != nil {
+			_ = enc.Close()
+			_ = f.Close()
+			t.Fatalf("zstd write: %v", err)
+		}
+		if err := enc.Close(); err != nil {
+			_ = f.Close()
+			t.Fatalf("zstd close: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("file close: %v", err)
+		}
+	}
+
+	// 3. RestoreZstd must reject a backup with broken foreign keys.
+	fkDir := t.TempDir()
+	fkDBPath := filepath.Join(fkDir, "broken-fk.db")
+	fkSt, err := Open(ctx, fkDBPath)
+	if err != nil {
+		t.Fatalf("Open broken-fk db: %v", err)
+	}
+	_ = fkSt.Close()
+
+	rawFK, err := sql.Open("sqlite", fkDBPath)
+	if err != nil {
+		t.Fatalf("sql.Open broken-fk: %v", err)
+	}
+	if _, err := rawFK.ExecContext(ctx, `
+		PRAGMA foreign_keys = OFF;
+		INSERT INTO media_items(id, camera_id, kind, title, object_key, thumb_key, content_type, size_bytes, duration_sec, pinned, meta_json, created_at)
+		VALUES('orphan-1', 'nonexistent-cam', 'snapshot', 'orphan', 'k-orphan', '', 'image/jpeg', 12, 0, 0, '{}', '2026-12-20T00:00:00.000000000Z');
+	`); err != nil {
+		_ = rawFK.Close()
+		t.Fatalf("insert orphan media_item: %v", err)
+	}
+	_ = rawFK.Close()
+
+	fkBackup := filepath.Join(fkDir, "broken-fk.db.zst")
+	compressFile(fkDBPath, fkBackup)
+	if err := RestoreZstd(fkBackup, filepath.Join(fkDir, "restore-fk.db")); err == nil {
+		t.Fatal("expected RestoreZstd to reject backup with broken foreign keys")
+	}
+
+	// 4. RestoreZstd must reject foreign SQLite DBs containing an unrelated schema_migrations table
+	// (both missing 001_init.sql and having 001_init.sql without application core tables).
+	foreignDir := t.TempDir()
+	foreign1Path := filepath.Join(foreignDir, "foreign1.db")
+	fDB1, err := sql.Open("sqlite", foreign1Path)
+	if err != nil {
+		t.Fatalf("sql.Open foreign1: %v", err)
+	}
+	if _, err := fDB1.ExecContext(ctx, `
+		CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL);
+		INSERT INTO schema_migrations(version, applied_at) VALUES ('other_app_001.sql', '2026-12-20T00:00:00Z');
+	`); err != nil {
+		_ = fDB1.Close()
+		t.Fatalf("init foreign1: %v", err)
+	}
+	_ = fDB1.Close()
+	foreign1Zst := filepath.Join(foreignDir, "foreign1.db.zst")
+	compressFile(foreign1Path, foreign1Zst)
+	if err := RestoreZstd(foreign1Zst, filepath.Join(foreignDir, "out1.db")); err == nil {
+		t.Fatal("expected RestoreZstd to reject foreign SQLite DB missing 001_init.sql")
+	}
+
+	foreign2Path := filepath.Join(foreignDir, "foreign2.db")
+	fDB2, err := sql.Open("sqlite", foreign2Path)
+	if err != nil {
+		t.Fatalf("sql.Open foreign2: %v", err)
+	}
+	if _, err := fDB2.ExecContext(ctx, `
+		CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL);
+		INSERT INTO schema_migrations(version, applied_at) VALUES ('001_init.sql', '2026-12-20T00:00:00Z');
+		CREATE TABLE users (id TEXT PRIMARY KEY);
+	`); err != nil {
+		_ = fDB2.Close()
+		t.Fatalf("init foreign2: %v", err)
+	}
+	_ = fDB2.Close()
+	foreign2Zst := filepath.Join(foreignDir, "foreign2.db.zst")
+	compressFile(foreign2Path, foreign2Zst)
+	if err := RestoreZstd(foreign2Zst, filepath.Join(foreignDir, "out2.db")); err == nil {
+		t.Fatal("expected RestoreZstd to reject foreign SQLite DB missing core application tables")
+	}
+}
+
+func TestStoreMutatorGuardsSessionEdgeCasesAndConcurrentBackupAndDelete(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "guards.db")
+
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if _, err := st.EnsureBootstrapUser(ctx, "admin", "orig-pw-hash"); err != nil {
+		t.Fatalf("EnsureBootstrapUser: %v", err)
+	}
+	u, err := st.GetUserByUsername(ctx, "admin")
+	if err != nil {
+		t.Fatalf("GetUserByUsername: %v", err)
+	}
+	futureExp := time.Now().UTC().Add(time.Hour)
+	for _, tok := range []string{"s-1", "s-2", "s-3"} {
+		if err := st.CreateSession(ctx, tok, u.ID, futureExp); err != nil {
+			t.Fatalf("CreateSession %s: %v", tok, err)
+		}
+	}
+
+	// Guard: UpdateUserPassword rejects empty newPasswordHash without modifying user or sessions.
+	for _, badHash := range []string{"", "   "} {
+		if err := st.UpdateUserPassword(ctx, u.ID, badHash, "s-1"); err == nil {
+			t.Fatalf("expected UpdateUserPassword(%q) rejected", badHash)
+		}
+	}
+	// Guard: RotateUserPassword rejects empty newPasswordHash, empty newSessionHash, zero or expired newSessionExpiresAt.
+	if err := st.RotateUserPassword(ctx, u.ID, "orig-pw-hash", "", "s-new", futureExp); err == nil {
+		t.Fatal("expected RotateUserPassword to reject empty newPasswordHash")
+	}
+	if err := st.RotateUserPassword(ctx, u.ID, "orig-pw-hash", "   ", "s-new", futureExp); err == nil {
+		t.Fatal("expected RotateUserPassword to reject whitespace newPasswordHash")
+	}
+	if err := st.RotateUserPassword(ctx, u.ID, "orig-pw-hash", "new-pw-hash", "", futureExp); err == nil {
+		t.Fatal("expected RotateUserPassword to reject empty newSessionHash")
+	}
+	if err := st.RotateUserPassword(ctx, u.ID, "orig-pw-hash", "new-pw-hash", "s-new", time.Time{}); err == nil {
+		t.Fatal("expected RotateUserPassword to reject zero newSessionExpiresAt")
+	}
+	if err := st.RotateUserPassword(ctx, u.ID, "orig-pw-hash", "new-pw-hash", "s-new", time.Now().UTC().Add(-time.Second)); err == nil {
+		t.Fatal("expected RotateUserPassword to reject already-expired newSessionExpiresAt")
+	}
+
+	// Verify none of the failed guard calls modified password hash or sessions.
+	gotU, err := st.GetUserByID(ctx, u.ID)
+	if err != nil || gotU.PasswordHash != "orig-pw-hash" {
+		t.Fatalf("password hash unexpectedly modified: %+v err=%v", gotU, err)
+	}
+	for _, tok := range []string{"s-1", "s-2", "s-3"} {
+		if _, err := st.GetSessionUser(ctx, tok); err != nil {
+			t.Fatalf("session %s unexpectedly modified/revoked: %v", tok, err)
+		}
+	}
+
+	// DeleteUserSessions with non-empty exceptTokenHash keeps only that session.
+	if err := st.DeleteUserSessions(ctx, u.ID, "s-2"); err != nil {
+		t.Fatalf("DeleteUserSessions(except=s-2): %v", err)
+	}
+	if _, err := st.GetSessionUser(ctx, "s-2"); err != nil {
+		t.Fatalf("expected s-2 retained, got %v", err)
+	}
+	for _, revoked := range []string{"s-1", "s-3"} {
+		if _, err := st.GetSessionUser(ctx, revoked); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected %s revoked, got %v", revoked, err)
+		}
+	}
+
+	// UpdateUserPassword with keepSessionHash == "" revokes all sessions.
+	if err := st.CreateSession(ctx, "s-extra", u.ID, futureExp); err != nil {
+		t.Fatalf("CreateSession s-extra: %v", err)
+	}
+	if err := st.UpdateUserPassword(ctx, u.ID, "updated-pw-hash", ""); err != nil {
+		t.Fatalf("UpdateUserPassword(keep=''): %v", err)
+	}
+	for _, revoked := range []string{"s-2", "s-extra"} {
+		if _, err := st.GetSessionUser(ctx, revoked); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected %s revoked when keepSessionHash is empty, got %v", revoked, err)
+		}
+	}
+
+	// GetSessionUser fail-closed eviction on unparseable expires_at.
+	if _, err := st.writer.ExecContext(ctx,
+		`INSERT INTO sessions(token_hash, user_id, expires_at, created_at) VALUES(?, ?, ?, ?)`,
+		"bad-exp-sess", u.ID, "not-a-valid-timestamp", formatTime(time.Now()),
+	); err != nil {
+		t.Fatalf("insert corrupt expires_at session: %v", err)
+	}
+	if _, err := st.GetSessionUser(ctx, "bad-exp-sess"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unparseable expires_at, got %v", err)
+	}
+	var badSessRem int
+	if err := st.reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE token_hash = ?`, "bad-exp-sess").Scan(&badSessRem); err != nil || badSessRem != 0 {
+		t.Fatalf("expected corrupt expires_at session evicted, remaining=%d err=%v", badSessRem, err)
+	}
+
+	// Camera mutator guards leave existing camera row untouched.
+	if _, err := st.CreateCamera(ctx, "No Token Cam", "no-tok", ""); err == nil {
+		t.Fatal("expected CreateCamera to reject empty tokenHash")
+	}
+	if _, err := st.CreateCamera(ctx, "Space Token Cam", "space-tok", "   "); err == nil {
+		t.Fatal("expected CreateCamera to reject whitespace tokenHash")
+	}
+	cam, err := st.CreateCamera(ctx, "Guard Cam", "guard-cam", "valid-hash")
+	if err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+	if err := st.UpdateCameraTokenHash(ctx, cam.ID, ""); err == nil {
+		t.Fatal("expected UpdateCameraTokenHash to reject empty newHash")
+	}
+	if err := st.UpdateCameraTokenHash(ctx, cam.ID, "  "); err == nil {
+		t.Fatal("expected UpdateCameraTokenHash to reject whitespace newHash")
+	}
+	badCam := cam
+	badCam.Name = "   "
+	if err := st.UpdateCamera(ctx, badCam); err == nil {
+		t.Fatal("expected UpdateCamera to reject empty/whitespace Name")
+	}
+	gotCam, err := st.GetCamera(ctx, cam.ID)
+	if err != nil || gotCam.Name != "Guard Cam" || gotCam.TokenHash != "valid-hash" {
+		t.Fatalf("failed camera guards mutated row: %+v err=%v", gotCam, err)
+	}
+
+	// BackupZstd concurrent with active WAL writers/readers, overwriting existing backup, and canceled-context cleanup.
+	backupDir := filepath.Join(dir, "backups")
+	backupPath := filepath.Join(backupDir, "live.db.zst")
+	if err := os.MkdirAll(backupDir, 0o750); err != nil {
+		t.Fatalf("mkdir backupDir: %v", err)
+	}
+	if err := os.WriteFile(backupPath, []byte("old-backup-content"), 0o600); err != nil {
+		t.Fatalf("seed existing backup: %v", err)
+	}
+
+	stopRW := make(chan struct{})
+	var rwWG sync.WaitGroup
+	rwWG.Add(2)
+	go func() {
+		defer rwWG.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stopRW:
+				return
+			default:
+				_, _ = st.CreateMediaItem(ctx, MediaItem{
+					CameraID:    cam.ID,
+					Kind:        "snapshot",
+					Title:       fmt.Sprintf("bw-%d", i),
+					ObjectKey:   fmt.Sprintf("bw-key-%d", i),
+					ContentType: "image/jpeg",
+					SizeBytes:   64,
+				})
+			}
+		}
+	}()
+	go func() {
+		defer rwWG.Done()
+		for {
+			select {
+			case <-stopRW:
+				return
+			default:
+				_, _ = st.ListMediaItems(ctx, MediaFilter{CameraID: cam.ID, Limit: 5})
+			}
+		}
+	}()
+
+	size, err := st.BackupZstd(ctx, backupPath)
+	close(stopRW)
+	rwWG.Wait()
+	if err != nil || size == 0 {
+		t.Fatalf("concurrent BackupZstd overwrite failed: size=%d err=%v", size, err)
+	}
+	restoredPath := filepath.Join(dir, "concurrent-restored.db")
+	if err := RestoreZstd(backupPath, restoredPath); err != nil {
+		t.Fatalf("RestoreZstd of concurrent backup failed: %v", err)
+	}
+
+	// Canceled context must fail BackupZstd and leave no temp artifacts behind.
+	cancelDir := filepath.Join(dir, "cancel-backup")
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := st.BackupZstd(canceledCtx, filepath.Join(cancelDir, "canceled.db.zst")); err == nil {
+		t.Fatal("expected BackupZstd with canceled context to fail")
+	}
+	entries, err := os.ReadDir(cancelDir)
+	if err != nil {
+		t.Fatalf("ReadDir cancelDir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("canceled BackupZstd leaked temp files: %v", entries)
+	}
+
+	// Race DeleteCameraReturningMediaKeys against concurrent CreateMediaItem calls.
+	raceCam, err := st.CreateCamera(ctx, "Race Cam", "race-cam", "tok-race")
+	if err != nil {
+		t.Fatalf("CreateCamera raceCam: %v", err)
+	}
+	if _, err := st.CreateMediaItem(ctx, MediaItem{
+		CameraID: raceCam.ID, Kind: "snapshot", Title: "pre", ObjectKey: "race-pre", ContentType: "image/jpeg", SizeBytes: 10,
+	}); err != nil {
+		t.Fatalf("CreateMediaItem pre: %v", err)
+	}
+
+	var raceWG sync.WaitGroup
+	var mu sync.Mutex
+	createdKeys := map[string]bool{"race-pre": true}
+	startRace := make(chan struct{})
+	for w := range 4 {
+		raceWG.Add(1)
+		go func(worker int) {
+			defer raceWG.Done()
+			<-startRace
+			for i := range 25 {
+				key := fmt.Sprintf("race-%d-%d", worker, i)
+				_, err := st.CreateMediaItem(ctx, MediaItem{
+					CameraID:    raceCam.ID,
+					Kind:        "snapshot",
+					Title:       key,
+					ObjectKey:   key,
+					ContentType: "image/jpeg",
+					SizeBytes:   16,
+				})
+				if err == nil {
+					mu.Lock()
+					createdKeys[key] = true
+					mu.Unlock()
+				}
+			}
+		}(w)
+	}
+
+	var deletedKeys []MediaObjectKeys
+	var delErr error
+	raceWG.Add(1)
+	go func() {
+		defer raceWG.Done()
+		<-startRace
+		time.Sleep(2 * time.Millisecond)
+		deletedKeys, delErr = st.DeleteCameraReturningMediaKeys(ctx, raceCam.ID)
+	}()
+
+	close(startRace)
+	raceWG.Wait()
+
+	if delErr != nil {
+		t.Fatalf("DeleteCameraReturningMediaKeys raced failed: %v", delErr)
+	}
+	returnedSet := make(map[string]bool, len(deletedKeys))
+	for _, k := range deletedKeys {
+		returnedSet[k.ObjectKey] = true
+	}
+	for k := range createdKeys {
+		if !returnedSet[k] {
+			t.Fatalf("created media key %q was missed by DeleteCameraReturningMediaKeys (returned=%d, created=%d)", k, len(returnedSet), len(createdKeys))
+		}
+	}
+	var leftover int
+	if err := st.reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM media_items WHERE camera_id = ?`, raceCam.ID).Scan(&leftover); err != nil || leftover != 0 {
+		t.Fatalf("expected 0 leftover media_items after raced camera delete, got %d err=%v", leftover, err)
 	}
 }

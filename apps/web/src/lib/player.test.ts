@@ -512,4 +512,83 @@ describe("attachStreamPlayer", () => {
     handle.stop();
     expect(mockHlsInstances[0]!.destroy).toHaveBeenCalledTimes(1);
   });
+
+  it("recovers Safari native LL-HLS once on refreshed token URL and reports fatal playback error otherwise", async () => {
+    // Force immediate LL-HLS fallback with Safari native HLS support
+    const fetchMock = vi.fn().mockResolvedValue(new Response("unavailable", { status: 401 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const events: Array<{ transport: PlaybackTransport; detail?: string }> = [];
+    const video = createVideoMock();
+    video.canPlayType = vi.fn((type: string): CanPlayTypeResult =>
+      type === "application/vnd.apple.mpegurl" ? "maybe" : "",
+    );
+
+    const handle = attachStreamPlayer(video, {
+      whepUrl: "/whep/cam_a1/whep",
+      hlsUrl: "/hls/cam_a1/index.m3u8?token=tok1",
+      token: "tok1",
+      onTransport: (transport, detail) => events.push({ transport, detail }),
+    });
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events.at(-1)).toEqual({ transport: "ll-hls", detail: undefined });
+    expect(mockHlsInstances).toHaveLength(0);
+    expect(video.getAttribute("src")).toBe("/hls/cam_a1/index.m3u8?token=tok1");
+    // jsdom resolves video.src to an absolute URL, which previously broke video.src !== currentHlsUrl
+    expect(video.src).not.toBe("/hls/cam_a1/index.m3u8?token=tok1");
+    expect(video.play).toHaveBeenCalledTimes(1);
+
+    // Refresh credentials with a new HLS token URL -> next video error should reload once
+    handle.updateCredentials({
+      token: "tok2",
+      hlsUrl: "/hls/cam_a1/index.m3u8?token=tok2",
+    });
+    video.dispatchEvent(new Event("error"));
+    expect(video.getAttribute("src")).toBe("/hls/cam_a1/index.m3u8?token=tok2");
+    expect(video.play).toHaveBeenCalledTimes(2);
+    expect(events.some((e) => e.transport === "error")).toBe(false);
+
+    // Another error without a newer URL must surface fatal playback error instead of looping
+    video.dispatchEvent(new Event("error"));
+    expect(events.at(-1)).toEqual({
+      transport: "error",
+      detail: "LL-HLS playback error",
+    });
+    expect(video.play).toHaveBeenCalledTimes(2);
+
+    handle.stop();
+  });
+
+  it("reports Safari native LL-HLS fatal error immediately when URL has not changed", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response("unavailable", { status: 401 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const events: Array<{ transport: PlaybackTransport; detail?: string }> = [];
+    const video = createVideoMock();
+    video.canPlayType = vi.fn((type: string): CanPlayTypeResult =>
+      type === "application/vnd.apple.mpegurl" ? "probably" : "",
+    );
+
+    const handle = attachStreamPlayer(video, {
+      whepUrl: "/whep/cam_a1/whep",
+      hlsUrl: "/hls/cam_a1/index.m3u8?token=tok1",
+      token: "tok1",
+      onTransport: (transport, detail) => events.push({ transport, detail }),
+    });
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events.at(-1)).toEqual({ transport: "ll-hls", detail: undefined });
+    expect(video.play).toHaveBeenCalledTimes(1);
+
+    // Error with unchanged relative URL must NOT reload video.src and must report fatal error
+    video.dispatchEvent(new Event("error"));
+    expect(video.play).toHaveBeenCalledTimes(1);
+    expect(events.at(-1)).toEqual({
+      transport: "error",
+      detail: "LL-HLS playback error",
+    });
+
+    handle.stop();
+  });
 });

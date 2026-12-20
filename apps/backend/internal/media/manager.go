@@ -126,6 +126,24 @@ func (m *Manager) QuotaBytes() int64 { return m.quotaBytes }
 // It stays live during Shutdown drain and is only canceled when Shutdown completes or times out.
 func (m *Manager) WorkContext() context.Context { return m.workCtx }
 
+// bindWorkContext derives a context from ctx that is also canceled when m.workCtx is canceled
+// (e.g. when Shutdown drain expires), ensuring HTTP-initiated ffmpeg/storage/backup work aborts promptly.
+func (m *Manager) bindWorkContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	workCtx, cancel := context.WithCancel(ctx)
+	if m.workCtx.Err() != nil {
+		cancel()
+		return workCtx, cancel
+	}
+	stop := context.AfterFunc(m.workCtx, cancel)
+	return workCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
 // Shutdown cancels interval timelapse tickers and drains all in-flight background uploads,
 // ffmpeg assemblies, backups, and quota enforcement until completion or ctx expiry.
 func (m *Manager) Shutdown(ctx context.Context) error {

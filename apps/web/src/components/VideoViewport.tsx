@@ -408,7 +408,11 @@ export function VideoViewport(props: {
   return (
     <section
       ref={containerEl}
-      class="flex flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/50"
+      class={`flex flex-col overflow-hidden ${
+        isFullscreen()
+          ? "h-screen w-screen rounded-none border-0 bg-black"
+          : "rounded-2xl border border-zinc-800 bg-zinc-900/50"
+      }`}
     >
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-4 py-3 text-xs">
         <div class="flex flex-wrap items-center gap-2">
@@ -669,7 +673,9 @@ export function VideoViewport(props: {
       </Show>
 
       <div
-        class={`relative flex aspect-video w-full items-center justify-center overflow-hidden bg-black ${props.compact && props.onFocus ? "cursor-pointer" : ""}`}
+        class={`relative flex ${
+          isFullscreen() ? "flex-1 min-h-0 w-full" : "aspect-video w-full"
+        } items-center justify-center overflow-hidden bg-black ${props.compact && props.onFocus ? "cursor-pointer" : ""}`}
         onClick={() => {
           if (props.compact && props.onFocus) props.onFocus();
         }}

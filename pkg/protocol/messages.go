@@ -153,6 +153,16 @@ const (
 	StreamStatusError    StreamStatus = "error"
 )
 
+// Validate checks that s is a supported stream status.
+func (s StreamStatus) Validate() error {
+	switch s {
+	case StreamStatusIdle, StreamStatusStarting, StreamStatusLive, StreamStatusStopping, StreamStatusError:
+		return nil
+	default:
+		return fmt.Errorf("invalid stream status %q", s)
+	}
+}
+
 // StreamProfile configures hardware H.264 encoding on the Raspberry Pi Zero 2 W.
 type StreamProfile struct {
 	Preset      string `json:"preset" yaml:"preset"`             // e.g. "1080p15", "720p24", "480p15", "custom"
@@ -345,7 +355,7 @@ func isValidSRTHost(host string) bool {
 		return false
 	}
 	for _, label := range strings.Split(host, ".") {
-		if len(label) == 0 || len(label) > 63 {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}
 		for i := 0; i < len(label); i++ {
@@ -471,6 +481,17 @@ type StreamStateEvent struct {
 	Detail string       `json:"detail,omitempty"`
 }
 
+// Validate checks that e carries a valid stream status and well-formed detail text.
+func (e StreamStateEvent) Validate() error {
+	if err := e.Status.Validate(); err != nil {
+		return err
+	}
+	if strings.ContainsRune(e.Detail, '\x00') {
+		return errors.New("stream state detail contains null byte")
+	}
+	return nil
+}
+
 // PiTelemetry captures Raspberry Pi Zero 2 W thermal, network, and resource metrics.
 type PiTelemetry struct {
 	CPUTempC       float64 `json:"cpu_temp_c"`
@@ -568,8 +589,8 @@ func (s *PrinterState) ApplyDelta(d PrinterDelta, at time.Time) {
 		return
 	}
 
-	startingNewPrint := (prevState != "PREPARE" && newState == "PREPARE") ||
-		((prevState == "" || prevState == "IDLE" || prevState == "FINISH" || prevState == "FAILED") && newState == "RUNNING")
+	startingNewPrint := prevState != "" && ((prevState != "PREPARE" && newState == "PREPARE") ||
+		((prevState == "IDLE" || prevState == "FINISH" || prevState == "FAILED") && newState == "RUNNING"))
 	if startingNewPrint {
 		s.LayerNum = 0
 		s.TotalLayerNum = 0

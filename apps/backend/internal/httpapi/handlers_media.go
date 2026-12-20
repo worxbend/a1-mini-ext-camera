@@ -27,8 +27,16 @@ func (s *Server) handleListMedia(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "list media failed"})
 		return
 	}
-	usedBytes, _ := s.deps.Store.TotalMediaBytes(r.Context())
-	byKind, _ := s.deps.Store.MediaKindStats(r.Context())
+	usedBytes, err := s.deps.Store.TotalMediaBytes(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "load media usage failed"})
+		return
+	}
+	byKind, err := s.deps.Store.MediaKindStats(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "load media stats failed"})
+		return
+	}
 	if byKind == nil {
 		byKind = map[string]store.MediaKindStat{}
 	}
@@ -150,7 +158,7 @@ func (s *Server) serveMediaObject(w http.ResponseWriter, r *http.Request, thumb 
 	lastMod := item.CreatedAt.UTC().Truncate(time.Second)
 
 	// Evaluate conditional validators before any MediaStore call to avoid OCI API overhead.
-	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" {
+	if inm := strings.TrimSpace(strings.Join(r.Header.Values("If-None-Match"), ",")); inm != "" {
 		if ifNoneMatchMatches(inm, etag) {
 			setMediaCacheHeaders(w, etag, lastMod)
 			w.WriteHeader(http.StatusNotModified)
@@ -189,7 +197,7 @@ func (s *Server) serveMediaObject(w http.ResponseWriter, r *http.Request, thumb 
 		if ifRangeMatches(r.Header.Get("If-Range"), etag, lastMod) {
 			parsed, ignore, ok := parseHTTPRange(rawRange)
 			if !ok {
-				s.writeRangeNotSatisfiable(w, r, key, item, thumb)
+				s.writeRangeNotSatisfiable(w, r, key, item, thumb, nil)
 				return
 			}
 			if !ignore {
@@ -198,13 +206,20 @@ func (s *Server) serveMediaObject(w http.ResponseWriter, r *http.Request, thumb 
 		}
 	}
 
+	// Short-circuit out-of-bounds ranges locally when exact object size is known from SQLite,
+	// avoiding wasted OCI Always Free GetRange/Head calls.
+	if br != nil && br.Suffix == 0 && (!thumb || item.ThumbKey == item.ObjectKey) && item.SizeBytes > 0 && br.Start >= item.SizeBytes {
+		s.writeRangeNotSatisfiable(w, r, key, item, thumb, nil)
+		return
+	}
+
 	stream, err := s.deps.MediaStore.GetRange(r.Context(), key, br)
 	if errors.Is(err, storage.ErrNotFound) {
 		writeMediaError(w, r, http.StatusNotFound, "object missing from storage")
 		return
 	}
 	if errors.Is(err, storage.ErrRangeNotSatisfiable) {
-		s.writeRangeNotSatisfiable(w, r, key, item, thumb)
+		s.writeRangeNotSatisfiable(w, r, key, item, thumb, err)
 		return
 	}
 	if err != nil {
@@ -241,9 +256,12 @@ func combinedRangeHeader(r *http.Request) string {
 	return strings.Join(nonEmpty, ",")
 }
 
-func (s *Server) writeRangeNotSatisfiable(w http.ResponseWriter, r *http.Request, key string, item store.MediaItem, thumb bool) {
+func (s *Server) writeRangeNotSatisfiable(w http.ResponseWriter, r *http.Request, key string, item store.MediaItem, thumb bool, rangeErr error) {
 	total := int64(-1)
-	if (!thumb || item.ThumbKey == item.ObjectKey) && item.SizeBytes > 0 {
+	var rnsErr *storage.RangeNotSatisfiableError
+	if errors.As(rangeErr, &rnsErr) && rnsErr.TotalSize > 0 {
+		total = rnsErr.TotalSize
+	} else if (!thumb || item.ThumbKey == item.ObjectKey) && item.SizeBytes > 0 {
 		total = item.SizeBytes
 	} else {
 		if meta, err := s.deps.MediaStore.Head(r.Context(), key); err == nil {
@@ -342,8 +360,6 @@ func parseHTTPRange(header string) (*storage.ByteRange, bool, bool) {
 	if !hasDash {
 		return nil, false, false
 	}
-	startStr = strings.TrimSpace(startStr)
-	endStr = strings.TrimSpace(endStr)
 
 	if startStr == "" {
 		if !isASCIIDigits(endStr) {

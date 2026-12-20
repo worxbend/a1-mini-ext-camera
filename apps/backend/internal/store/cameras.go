@@ -73,6 +73,9 @@ func (s *Store) CreateCamera(ctx context.Context, name, slug, tokenHash string) 
 	if name == "" {
 		return Camera{}, errors.New("camera name must not be empty")
 	}
+	if strings.TrimSpace(tokenHash) == "" {
+		return Camera{}, errors.New("camera tokenHash must not be empty")
+	}
 
 	profile, _ := protocol.PresetProfile("1080p15")
 	controls := protocol.CameraControls{RotationDeg: 0, AWB: "auto"}
@@ -165,6 +168,10 @@ func (s *Store) GetCameraByTokenHash(ctx context.Context, tokenHash string) (Cam
 
 // UpdateCamera updates mutable camera metadata, mode, profile, controls, and timelapse config.
 func (s *Store) UpdateCamera(ctx context.Context, cam Camera) error {
+	cam.Name = strings.TrimSpace(cam.Name)
+	if cam.Name == "" {
+		return errors.New("camera name must not be empty")
+	}
 	pJSON, err := json.Marshal(cam.Profile)
 	if err != nil {
 		return err
@@ -195,6 +202,9 @@ func (s *Store) UpdateCamera(ctx context.Context, cam Camera) error {
 
 // UpdateCameraTokenHash rotates the stored bearer token hash for a camera.
 func (s *Store) UpdateCameraTokenHash(ctx context.Context, id, newHash string) error {
+	if strings.TrimSpace(newHash) == "" {
+		return errors.New("camera tokenHash must not be empty")
+	}
 	res, err := s.writer.ExecContext(ctx, `UPDATE cameras SET token_hash = ? WHERE id = ?`, newHash, id)
 	if err != nil {
 		return err

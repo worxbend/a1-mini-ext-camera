@@ -28,7 +28,10 @@ const sessionCookieName = "a1cam_session"
 
 type contextKey string
 
-const userContextKey contextKey = "auth_user"
+const (
+	userContextKey        contextKey = "auth_user"
+	sessionHashContextKey contextKey = "auth_session_hash"
+)
 
 // Dependencies bundles all services required by the HTTP/WSS control plane.
 type Dependencies struct {
@@ -274,12 +277,17 @@ func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) isInternalPeer(r *http.Request) bool {
+	if len(r.Header.Values("X-Forwarded-For")) > 0 ||
+		len(r.Header.Values("Forwarded")) > 0 ||
+		len(r.Header.Values("X-Forwarded-Host")) > 0 {
+		return false
+	}
 	addr, _ := parseRemoteAddr(r.RemoteAddr)
 	if !addr.IsValid() {
 		return false
 	}
 	u := addr.Unmap()
-	return u.IsLoopback() || u.IsPrivate() || s.deps.Config.IsTrustedProxy(u)
+	return u.IsLoopback() || u.IsPrivate()
 }
 
 func (s *Server) handleMediaMTXAuth(w http.ResponseWriter, r *http.Request) {
@@ -310,12 +318,14 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 			return
 		}
-		user, err := s.deps.Store.GetSessionUser(r.Context(), auth.HashToken(cookie.Value))
+		sessionHash := auth.HashToken(cookie.Value)
+		user, err := s.deps.Store.GetSessionUser(r.Context(), sessionHash)
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "session expired or invalid"})
 			return
 		}
 		ctx := context.WithValue(r.Context(), userContextKey, user)
+		ctx = context.WithValue(ctx, sessionHashContextKey, sessionHash)
 		next(w, r.WithContext(ctx))
 	}
 }
@@ -411,6 +421,11 @@ func (s *Server) effectiveRequestScheme(r *http.Request) string {
 func currentUser(r *http.Request) store.User {
 	u, _ := r.Context().Value(userContextKey).(store.User)
 	return u
+}
+
+func currentSessionHash(r *http.Request) string {
+	h, _ := r.Context().Value(sessionHashContextKey).(string)
+	return h
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64, allowEmpty, disallowUnknown bool) bool {

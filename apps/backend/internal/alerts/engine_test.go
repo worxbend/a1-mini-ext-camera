@@ -6,8 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
+	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -544,8 +547,11 @@ func TestAlertSecuritySanitizationNormalizationAndClearSecret(t *testing.T) {
 		t.Fatalf("APIBaseURL=%q, want %q", sum.APIBaseURL, "https://tg.example.com:8443")
 	}
 
-	// NormalizeAndValidateChannelConfig trims whitespace-padded URLs and chat_ids.
-	normWH, err := NormalizeAndValidateChannelConfig("webhook", `{"url":"  https://hooks.example.com/a1  ","secret":"s1","extra":"ignored"}`)
+	// NormalizeAndValidateChannelConfig trims whitespace-padded URLs and rejects unknown fields.
+	if _, err := NormalizeAndValidateChannelConfig("webhook", `{"url":"https://hooks.example.com/a1","secret":"s1","extra":"rejected"}`); err == nil {
+		t.Fatal("expected unknown field in webhook config to fail")
+	}
+	normWH, err := NormalizeAndValidateChannelConfig("webhook", `{"url":"  https://hooks.example.com/a1  ","secret":"s1"}`)
 	if err != nil {
 		t.Fatalf("NormalizeAndValidateChannelConfig webhook: %v", err)
 	}
@@ -567,5 +573,281 @@ func TestAlertSecuritySanitizationNormalizationAndClearSecret(t *testing.T) {
 	}
 	if RedactChannelConfig("webhook", cleared).HasSecret {
 		t.Fatal("expected HasSecret=false after clear_secret")
+	}
+}
+
+func TestAlertStrictValidationTelegramQueryWhitespaceSecretAndUnsignedWebhook(t *testing.T) {
+	t.Parallel()
+
+	// Strict unknown-field and trailing-token rejection on create.
+	badConfigs := []struct {
+		kind string
+		raw  string
+	}{
+		{"telegram", `{"bot_token":"123:abc","chat_id":"1","unknown":1}`},
+		{"telegram", `{"bot_token":"123:abc","chat_id":"1"}{"extra":1}`},
+		{"discord", `{"webhook_url":"https://discord.com/api/webhooks/1/2","unknown":true}`},
+		{"webhook", `{"url":"https://hooks.example.com/a1","unknown":"x"}`},
+		{"webhook", `{"url":"https://hooks.example.com/a1"} trailing`},
+		// Telegram api_base_url query, force-query, and fragment rejection.
+		{"telegram", `{"bot_token":"123:abc","chat_id":"1","api_base_url":"https://api.telegram.org?a=1"}`},
+		{"telegram", `{"bot_token":"123:abc","chat_id":"1","api_base_url":"https://api.telegram.org?"}`},
+		{"telegram", `{"bot_token":"123:abc","chat_id":"1","api_base_url":"https://api.telegram.org#frag"}`},
+	}
+	for _, tc := range badConfigs {
+		if _, err := NormalizeAndValidateChannelConfig(tc.kind, tc.raw); err == nil {
+			t.Fatalf("expected NormalizeAndValidateChannelConfig(%s, %s) to fail", tc.kind, tc.raw)
+		}
+	}
+
+	// Strict unknown-field and trailing-token rejection on merge.
+	if _, err := MergeChannelConfig("telegram", `{"bot_token":"123:abc","chat_id":"1"}`, json.RawMessage(`{"chat_id":"2","bogus":1}`)); err == nil {
+		t.Fatal("expected unknown field in telegram merge to fail")
+	}
+	if _, err := MergeChannelConfig("discord", `{"webhook_url":"https://discord.com/api/webhooks/1/2"}`, json.RawMessage(`{"url":"https://discord.com/x"}`)); err == nil {
+		t.Fatal("expected mismatched field in discord merge to fail")
+	}
+	if _, err := MergeChannelConfig("webhook", `{"url":"https://hooks.example.com/a1"}`, json.RawMessage(`{"url":"https://hooks.example.com/a2"}{"extra":1}`)); err == nil {
+		t.Fatal("expected trailing token in webhook merge to fail")
+	}
+
+	// Whitespace-only webhook secret normalized to "" so RedactChannelConfig and deliver agree.
+	normWS, err := NormalizeAndValidateChannelConfig("webhook", `{"url":"https://hooks.example.com/a1","secret":"   \t  "}`)
+	if err != nil {
+		t.Fatalf("NormalizeAndValidateChannelConfig whitespace secret: %v", err)
+	}
+	var wh WebhookConfig
+	_ = json.Unmarshal([]byte(normWS), &wh)
+	if wh.Secret != "" {
+		t.Fatalf("expected whitespace-only secret normalized to empty, got %q", wh.Secret)
+	}
+	if RedactChannelConfig("webhook", normWS).HasSecret {
+		t.Fatal("expected HasSecret=false for normalized whitespace-only secret")
+	}
+
+	// Unsigned webhook omits X-A1Cam-Signature header completely.
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "unsigned.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var hasSigHeader atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := r.Header["X-A1cam-Signature"]; ok {
+			hasSigHeader.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	whCfg, _ := NormalizeAndValidateChannelConfig("webhook", `{"url":"`+srv.URL+`/unsigned","secret":"   "}`)
+	ch, err := st.CreateAlertChannel(ctx, store.AlertChannel{
+		Kind: "webhook", Name: "Unsigned", ConfigJSON: whCfg, Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateAlertChannel: %v", err)
+	}
+	eng := NewEngine(st, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	eng.SetHTTPClient(srv.Client())
+	if err := eng.SendTest(ctx, ch.ID); err != nil {
+		t.Fatalf("SendTest unsigned: %v", err)
+	}
+	if hasSigHeader.Load() {
+		t.Fatal("unsigned webhook must omit X-A1Cam-Signature header")
+	}
+
+	// SendTest for nonexistent channel returns store.ErrNotFound.
+	if err := eng.SendTest(ctx, "does-not-exist"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("SendTest missing channel err=%v, want store.ErrNotFound", err)
+	}
+}
+
+func TestAlertCooldownErrorPropagationThresholdRuleBroadcastAndShutdownAbort(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "threshold.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var mu sync.Mutex
+	var broadcasts []protocol.BrowserEvent
+	eng := NewEngine(st, slog.New(slog.NewTextHandler(io.Discard, nil)), func(ev protocol.BrowserEvent) {
+		mu.Lock()
+		broadcasts = append(broadcasts, ev)
+		mu.Unlock()
+	})
+
+	cam, err := st.CreateCamera(ctx, "Alert Cam", "alert-cam", "tok-hash")
+	if err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+
+	// 1. FireThresholdRuleAsync: below threshold & NaN do not fire or broadcast.
+	if fired, err := eng.FireThresholdRuleAsync(ctx, cam.ID, protocol.AlertRulePiOverheat, "oh:1", 65.0, "cool"); err != nil || fired {
+		t.Fatalf("below threshold: fired=%v err=%v", fired, err)
+	}
+	if fired, err := eng.FireThresholdRuleAsync(ctx, cam.ID, protocol.AlertRulePiOverheat, "oh:1", math.NaN(), "nan"); err != nil || fired {
+		t.Fatalf("NaN threshold: fired=%v err=%v", fired, err)
+	}
+
+	// At/above default threshold (72.0) fires and broadcasts BrowserEventAlert.
+	if fired, err := eng.FireThresholdRuleAsync(ctx, cam.ID, protocol.AlertRulePiOverheat, "oh:1", 72.5, "hot"); err != nil || !fired {
+		t.Fatalf("above threshold: fired=%v err=%v", fired, err)
+	}
+	// Repeat inside cooldown is suppressed and does NOT broadcast again.
+	if fired, err := eng.FireThresholdRuleAsync(ctx, cam.ID, protocol.AlertRulePiOverheat, "oh:1", 80.0, "hotter"); err != nil || fired {
+		t.Fatalf("cooldown repeat: fired=%v err=%v", fired, err)
+	}
+
+	// Disable rule -> suppressed and no broadcast.
+	rule, _ := st.GetAlertRule(ctx, string(protocol.AlertRuleQuotaWarn))
+	rule.Enabled = false
+	_, _ = st.UpdateAlertRule(ctx, rule)
+	if fired, err := eng.FireThresholdRuleAsync(ctx, "", protocol.AlertRuleQuotaWarn, "qw:1", 99.0, "full"); err != nil || fired {
+		t.Fatalf("disabled threshold rule: fired=%v err=%v", fired, err)
+	}
+
+	mu.Lock()
+	if len(broadcasts) != 1 || broadcasts[0].Type != protocol.BrowserEventAlert || broadcasts[0].CameraID != cam.ID {
+		t.Fatalf("unexpected broadcasts: %+v", broadcasts)
+	}
+	mu.Unlock()
+
+	// 2. Shutdown timeout aborts a hung webhook delivery and rejects async dispatch after Shutdown.
+	reqStarted := make(chan struct{}, 1)
+	reqCanceled := make(chan struct{}, 1)
+	hungSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case reqStarted <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+		select {
+		case reqCanceled <- struct{}{}:
+		default:
+		}
+	}))
+	defer func() {
+		hungSrv.CloseClientConnections()
+		hungSrv.Close()
+	}()
+
+	hungCfg, _ := json.Marshal(WebhookConfig{URL: hungSrv.URL + "/hang"})
+	_, err = st.CreateAlertChannel(ctx, store.AlertChannel{Kind: "webhook", Name: "Hung", ConfigJSON: string(hungCfg), Enabled: true})
+	if err != nil {
+		t.Fatalf("CreateAlertChannel hung: %v", err)
+	}
+	eng.SetHTTPClient(hungSrv.Client())
+
+	fired, err := eng.FireAsync(ctx, cam.ID, "pi_throttled", "hung:1", "throttled", 0)
+	if err != nil || !fired {
+		t.Fatalf("FireAsync hung: fired=%v err=%v", fired, err)
+	}
+	select {
+	case <-reqStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for hung webhook request to start")
+	}
+
+	shutCtx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer cancel()
+	if err := eng.Shutdown(shutCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected Shutdown to return DeadlineExceeded on hung webhook, got %v", err)
+	}
+	select {
+	case <-reqCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("expected hung webhook request to be canceled when Shutdown timed out")
+	}
+
+	// Post-Shutdown FireAsync still records without launching untracked goroutines or panicking.
+	if fired, err := eng.FireAsync(ctx, cam.ID, "pi_throttled", "post-shut:1", "after shutdown", 0); err != nil || !fired {
+		t.Fatalf("post-Shutdown FireAsync: fired=%v err=%v", fired, err)
+	}
+
+	// 3. LastAlertEventTime error propagation when store is closed.
+	closedSt, err := store.Open(ctx, filepath.Join(t.TempDir(), "closed.db"))
+	if err != nil {
+		t.Fatalf("store.Open closed: %v", err)
+	}
+	_ = closedSt.Close()
+	closedEng := NewEngine(closedSt, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	if fired, err := closedEng.Fire(ctx, "", "pi_overheat", "err:1", "msg", time.Minute); err == nil || fired || !strings.Contains(err.Error(), "check alert cooldown") {
+		t.Fatalf("expected check alert cooldown error on closed DB, got fired=%v err=%v", fired, err)
+	}
+}
+
+func TestSSRFSDialContextDNSValidation(t *testing.T) {
+	t.Parallel()
+
+	dialer := &net.Dialer{Timeout: 100 * time.Millisecond}
+	ctx := context.Background()
+
+	cases := []struct {
+		name    string
+		addr    string
+		lookup  netIPLookupFunc
+		wantErr string
+	}{
+		{
+			name: "private IP via DNS",
+			addr: "private.example.test:443",
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("10.0.0.5")}, nil
+			},
+			wantErr: "blocked non-public destination IP",
+		},
+		{
+			name: "mixed public and private DNS records blocked",
+			addr: "mixed.example.test:443",
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("192.168.1.10")}, nil
+			},
+			wantErr: "blocked non-public destination IP",
+		},
+		{
+			name: "empty DNS response rejected",
+			addr: "empty.example.test:443",
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				return nil, nil
+			},
+			wantErr: "resolved to no addresses",
+		},
+		{
+			name: "IPv4-mapped IPv6 literal loopback blocked",
+			addr: "[::ffff:127.0.0.1]:443",
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				t.Fatal("literal IP should not invoke DNS lookup")
+				return nil, nil
+			},
+			wantErr: "blocked non-public destination IP",
+		},
+		{
+			name: "IPv4-mapped IPv6 via DNS blocked",
+			addr: "mapped.example.test:443",
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("::ffff:127.0.0.1")}, nil
+			},
+			wantErr: "blocked non-public destination IP",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dialFn := ssrfSafeDialContext(dialer, tc.lookup)
+			conn, err := dialFn(ctx, "tcp", tc.addr)
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("dial(%s) err=%v, want substring %q", tc.addr, err, tc.wantErr)
+			}
+		})
 	}
 }

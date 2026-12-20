@@ -80,7 +80,9 @@ type Agent struct {
 	now                func() time.Time
 	onBackoff          func(time.Duration) // optional test hook
 
-	lastHeartbeatUnixNano atomic.Int64
+	lastHeartbeat   atomic.Pointer[time.Time]
+	suppressCamIdle atomic.Bool
+	camIdleSeq      atomic.Uint64
 
 	// streamMu serializes camera stream mutations (start/stop/update/thermal step-down/restore)
 	// so concurrent control commands and thermal transitions never race.
@@ -147,9 +149,9 @@ func (a *Agent) SetPrinterSnapshot(fn func() (protocol.PrinterState, bool)) {
 // and that the camera supervisor's CSI mutex has not been held past its safety limit.
 // Safe to call concurrently and never blocks on CSI or stream locks.
 func (a *Agent) CheckLiveness() error {
-	if last := a.lastHeartbeatUnixNano.Load(); last > 0 {
+	if last := a.lastHeartbeat.Load(); last != nil {
 		limit := a.livenessTimeout()
-		if age := a.now().Sub(time.Unix(0, last)); age > limit {
+		if age := a.nowTime().Sub(*last); age > limit {
 			return fmt.Errorf("agent heartbeat stale for %s (limit %s)", age.Round(time.Millisecond), limit)
 		}
 	}
@@ -162,11 +164,15 @@ func (a *Agent) CheckLiveness() error {
 }
 
 func (a *Agent) touchHeartbeat() {
-	nowFn := a.now
-	if nowFn == nil {
-		nowFn = time.Now
+	now := a.nowTime()
+	a.lastHeartbeat.Store(&now)
+}
+
+func (a *Agent) nowTime() time.Time {
+	if a.now != nil {
+		return a.now()
 	}
-	a.lastHeartbeatUnixNano.Store(nowFn().UnixNano())
+	return time.Now()
 }
 
 func (a *Agent) livenessTimeout() time.Duration {
@@ -261,22 +267,6 @@ func (a *Agent) SendPrinterState(state protocol.PrinterState) {
 	_ = a.sendEnvelope(protocol.TypePrinterState, "", state)
 }
 
-func (a *Agent) latestPrinterState() (protocol.PrinterState, bool) {
-	a.mu.Lock()
-	snapFn := a.printerSnapshot
-	cached := a.lastPrinterState
-	a.mu.Unlock()
-	if snapFn != nil {
-		if st, ok := snapFn(); ok {
-			return st, true
-		}
-	}
-	if cached != nil {
-		return *cached, true
-	}
-	return protocol.PrinterState{}, false
-}
-
 func (a *Agent) connectAndServe(ctx context.Context) (helloDone bool, err error) {
 	wsURL, err := buildWSURL(a.cfg.Backend.URL, "/agent/v1/ws")
 	if err != nil {
@@ -301,11 +291,6 @@ func (a *Agent) connectAndServe(ctx context.Context) (helloDone bool, err error)
 	var wg sync.WaitGroup
 	ctrlQ := newControlQueue()
 
-	a.mu.Lock()
-	a.conn = conn
-	a.sessCtx = sessCtx
-	a.mu.Unlock()
-
 	defer func() {
 		sessCancel()
 		ctrlQ.close()
@@ -320,7 +305,7 @@ func (a *Agent) connectAndServe(ctx context.Context) (helloDone bool, err error)
 	}()
 
 	hostname, _ := os.Hostname()
-	if err := a.sendEnvelope(protocol.TypeHello, "", protocol.HelloPayload{
+	if err := a.sendEnvelopeOn(conn, sessCtx, protocol.TypeHello, "", protocol.HelloPayload{
 		EdgeVersion:  a.version,
 		Hostname:     hostname,
 		Arch:         runtime.GOARCH,
@@ -333,10 +318,32 @@ func (a *Agent) connectAndServe(ctx context.Context) (helloDone bool, err error)
 	a.touchHeartbeat()
 	a.logger.Info("connected to OCI backend WSS", "url", wsURL)
 
-	if st, ok := a.latestPrinterState(); ok {
-		if err := a.sendEnvelope(protocol.TypePrinterState, "", st); err != nil {
-			return helloDone, err
-		}
+	// Publish a.conn/a.sessCtx and perform post-hello printer state replay under
+	// a.writeMu so concurrent SendPrinterState calls cannot overtake TypeHello or
+	// race ahead of the initial replay.
+	a.writeMu.Lock()
+	a.mu.Lock()
+	a.conn = conn
+	a.sessCtx = sessCtx
+	snapFn := a.printerSnapshot
+	cached := a.lastPrinterState
+	a.mu.Unlock()
+
+	var st protocol.PrinterState
+	var hasState bool
+	if snapFn != nil {
+		st, hasState = snapFn()
+	}
+	if !hasState && cached != nil {
+		st, hasState = *cached, true
+	}
+	var replayErr error
+	if hasState {
+		replayErr = a.writeEnvelopeLocked(conn, sessCtx, protocol.TypePrinterState, "", st)
+	}
+	a.writeMu.Unlock()
+	if replayErr != nil {
+		return helloDone, replayErr
 	}
 
 	wg.Add(1)
@@ -557,7 +564,7 @@ func (a *Agent) checkThermalGuardrail(ctx context.Context, m protocol.PiTelemetr
 			a.coolStreak = 0
 			a.publishTokenIssuedAt = time.Time{}
 			a.mu.Unlock()
-			a.cam.StopStream()
+			a.stopStreamSuppressed()
 			a.emitStreamState(protocol.StreamStatusIdle, "token_refresh")
 			a.logger.Warn("thermal step-down requested publish token refresh on passively cooled Pi Zero 2 W",
 				"cpu_temp_c", m.CPUTempC,
@@ -569,7 +576,7 @@ func (a *Agent) checkThermalGuardrail(ctx context.Context, m protocol.PiTelemetr
 
 		stepCmd := activeCmd
 		stepCmd.Profile = lowProf
-		if err := a.cam.StartStream(ctx, stepCmd, a.emitStreamState); err != nil {
+		if err := a.cam.StartStream(ctx, stepCmd, a.onCameraStreamState); err != nil {
 			a.logger.Warn("thermal step-down failed to restart stream", "cpu_temp_c", m.CPUTempC, "throttled", m.ThrottledNow, "error", err)
 			return
 		}
@@ -625,7 +632,7 @@ func (a *Agent) checkThermalGuardrail(ctx context.Context, m protocol.PiTelemetr
 			a.hotStreak = 0
 			a.publishTokenIssuedAt = time.Time{}
 			a.mu.Unlock()
-			a.cam.StopStream()
+			a.stopStreamSuppressed()
 			a.emitStreamState(protocol.StreamStatusIdle, "token_refresh")
 			a.logger.Info("thermal guardrail cleared, requested publish token refresh to restore profile",
 				"cpu_temp_c", m.CPUTempC,
@@ -636,7 +643,7 @@ func (a *Agent) checkThermalGuardrail(ctx context.Context, m protocol.PiTelemetr
 		restoreCmd := activeCmd
 		restoreCmd.Profile = desiredProfile
 		restoreCmd.Controls = desiredControls
-		if err := a.cam.StartStream(ctx, restoreCmd, a.emitStreamState); err != nil {
+		if err := a.cam.StartStream(ctx, restoreCmd, a.onCameraStreamState); err != nil {
 			a.logger.Warn("thermal recovery failed to restore desired profile", "cpu_temp_c", m.CPUTempC, "error", err)
 			return
 		}
@@ -701,7 +708,7 @@ func (a *Agent) handleControlCommand(ctx context.Context, env protocol.Envelope)
 				"active_preset", effectiveCmd.Profile.Preset,
 			)
 		}
-		if err := a.cam.StartStream(ctx, effectiveCmd, a.emitStreamState); err != nil {
+		if err := a.cam.StartStream(ctx, effectiveCmd, a.onCameraStreamState); err != nil {
 			a.emitStreamState(protocol.StreamStatusError, err.Error())
 		}
 
@@ -709,11 +716,14 @@ func (a *Agent) handleControlCommand(ctx context.Context, env protocol.Envelope)
 		a.streamMu.Lock()
 		defer a.streamMu.Unlock()
 
-		a.cam.StopStream()
 		a.mu.Lock()
 		a.publishTokenIssuedAt = time.Time{}
 		a.mu.Unlock()
-		a.emitStreamState(protocol.StreamStatusIdle, "")
+		prevIdle := a.camIdleSeq.Load()
+		a.cam.StopStream()
+		if a.camIdleSeq.Load() == prevIdle {
+			a.emitStreamState(protocol.StreamStatusIdle, "")
+		}
 
 	case protocol.TypeUpdateControls:
 		var upd protocol.UpdateControlsCommand
@@ -740,7 +750,7 @@ func (a *Agent) handleControlCommand(ctx context.Context, env protocol.Envelope)
 				a.mu.Lock()
 				a.publishTokenIssuedAt = time.Time{}
 				a.mu.Unlock()
-				a.cam.StopStream()
+				a.stopStreamSuppressed()
 				a.emitStreamState(protocol.StreamStatusIdle, "token_refresh")
 				a.logger.Info("requested publish token refresh on live update_controls")
 				return
@@ -753,7 +763,7 @@ func (a *Agent) handleControlCommand(ctx context.Context, env protocol.Envelope)
 					"active_preset", activeCmd.Profile.Preset,
 				)
 			}
-			if err := a.cam.StartStream(ctx, activeCmd, a.emitStreamState); err != nil {
+			if err := a.cam.StartStream(ctx, activeCmd, a.onCameraStreamState); err != nil {
 				a.emitStreamState(protocol.StreamStatusError, err.Error())
 			}
 		}
@@ -802,6 +812,22 @@ func (a *Agent) handleCaptureFrame(ctx context.Context, env protocol.Envelope) {
 	_ = a.sendEnvelope(protocol.TypeFrameResult, env.RequestID, protocol.FrameResultPayload{Status: protocol.FrameResultUploaded})
 }
 
+func (a *Agent) stopStreamSuppressed() {
+	a.suppressCamIdle.Store(true)
+	defer a.suppressCamIdle.Store(false)
+	a.cam.StopStream()
+}
+
+func (a *Agent) onCameraStreamState(status protocol.StreamStatus, detail string) {
+	if status == protocol.StreamStatusIdle && detail == "" {
+		if a.suppressCamIdle.Load() {
+			return
+		}
+		a.camIdleSeq.Add(1)
+	}
+	a.emitStreamState(status, detail)
+}
+
 func (a *Agent) emitStreamState(status protocol.StreamStatus, detail string) {
 	_ = a.sendEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{
 		Status: status,
@@ -827,6 +853,7 @@ func (a *Agent) uploadFrame(ctx context.Context, uploadToken string, jpegBytes [
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("frame upload http %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	return nil
 }
 
@@ -835,9 +862,19 @@ func (a *Agent) sendEnvelope(msgType protocol.MessageType, requestID string, pay
 	conn := a.conn
 	baseCtx := a.sessCtx
 	a.mu.Unlock()
+	return a.sendEnvelopeOn(conn, baseCtx, msgType, requestID, payload)
+}
+
+func (a *Agent) sendEnvelopeOn(conn *websocket.Conn, baseCtx context.Context, msgType protocol.MessageType, requestID string, payload any) error {
 	if conn == nil {
 		return errors.New("not connected")
 	}
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	return a.writeEnvelopeLocked(conn, baseCtx, msgType, requestID, payload)
+}
+
+func (a *Agent) writeEnvelopeLocked(conn *websocket.Conn, baseCtx context.Context, msgType protocol.MessageType, requestID string, payload any) error {
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
@@ -852,8 +889,6 @@ func (a *Agent) sendEnvelope(msgType protocol.MessageType, requestID string, pay
 	if err != nil {
 		return err
 	}
-	a.writeMu.Lock()
-	defer a.writeMu.Unlock()
 	ctx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
 	defer cancel()
 	return conn.Write(ctx, websocket.MessageText, b)

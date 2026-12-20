@@ -55,8 +55,8 @@ type Supervisor struct {
 
 	// opMu serializes CSI hardware operations (StartStream, StopStream, CaptureStill)
 	// so rpicam-vid and rpicam-still never overlap.
-	opMu                sync.Mutex
-	opHoldStartUnixNano atomic.Int64
+	opMu        sync.Mutex
+	opHoldStart atomic.Pointer[time.Time]
 
 	// mu protects short-lived state reads/writes only so IsStreaming/ActiveCommand never stall.
 	mu           sync.Mutex
@@ -64,6 +64,7 @@ type Supervisor struct {
 	activeCmd    *protocol.StartStreamCommand
 	cancelStream context.CancelFunc
 	streamDone   chan struct{}
+	suppressIdle *atomic.Bool
 }
 
 // NewSupervisor creates a CSI camera pipeline supervisor.
@@ -192,7 +193,9 @@ func (s *Supervisor) StartStream(parentCtx context.Context, cmd protocol.StartSt
 	defer s.unlockOp()
 
 	// Ensure previous CSI owner exits completely before starting a new one.
-	s.stopStreamLocked()
+	// Suppress the outgoing pipeline's terminal Idle("") callback so a live replacement
+	// never emits a stale Idle between the outgoing and incoming pipelines.
+	s.stopStreamLocked(false)
 
 	if err := parentCtx.Err(); err != nil {
 		return err
@@ -200,6 +203,7 @@ func (s *Supervisor) StartStream(parentCtx context.Context, cmd protocol.StartSt
 
 	ctx, cancel := context.WithCancel(parentCtx)
 	done := make(chan struct{})
+	suppressIdle := &atomic.Bool{}
 	cmdCopy := cmd
 
 	s.mu.Lock()
@@ -207,9 +211,10 @@ func (s *Supervisor) StartStream(parentCtx context.Context, cmd protocol.StartSt
 	s.activeCmd = &cmdCopy
 	s.cancelStream = cancel
 	s.streamDone = done
+	s.suppressIdle = suppressIdle
 	s.mu.Unlock()
 
-	go s.runPipeline(ctx, cancel, done, cmdCopy, srtURL, onState)
+	go s.runPipeline(ctx, cancel, done, suppressIdle, cmdCopy, srtURL, onState)
 	return nil
 }
 
@@ -217,18 +222,18 @@ func (s *Supervisor) StartStream(parentCtx context.Context, cmd protocol.StartSt
 func (s *Supervisor) StopStream() {
 	s.lockOp()
 	defer s.unlockOp()
-	s.stopStreamLocked()
+	s.stopStreamLocked(true)
 }
 
 // CheckLiveness verifies that CSI hardware operations (opMu) have not been held
 // continuously past stillTimeout + 5s. It never blocks on opMu.
 func (s *Supervisor) CheckLiveness() error {
-	start := s.opHoldStartUnixNano.Load()
-	if start == 0 {
+	start := s.opHoldStart.Load()
+	if start == nil {
 		return nil
 	}
 	maxHold := s.stillTimeoutDuration() + livenessOpMuSlack
-	held := s.nowTime().Sub(time.Unix(0, start))
+	held := s.nowTime().Sub(*start)
 	if held > maxHold {
 		return fmt.Errorf("camera supervisor opMu held for %s (limit %s)", held.Round(time.Millisecond), maxHold)
 	}
@@ -237,11 +242,12 @@ func (s *Supervisor) CheckLiveness() error {
 
 func (s *Supervisor) lockOp() {
 	s.opMu.Lock()
-	s.opHoldStartUnixNano.Store(s.nowTime().UnixNano())
+	now := s.nowTime()
+	s.opHoldStart.Store(&now)
 }
 
 func (s *Supervisor) unlockOp() {
-	s.opHoldStartUnixNano.Store(0)
+	s.opHoldStart.Store(nil)
 	s.opMu.Unlock()
 }
 
@@ -273,14 +279,18 @@ func (s *Supervisor) clearStreamState(done chan struct{}) {
 		s.activeCmd = nil
 		s.cancelStream = nil
 		s.streamDone = nil
+		s.suppressIdle = nil
 	}
 	s.mu.Unlock()
 }
 
-func (s *Supervisor) stopStreamLocked() {
+func (s *Supervisor) stopStreamLocked(emitIdle bool) {
 	s.mu.Lock()
 	cancel := s.cancelStream
 	done := s.streamDone
+	if !emitIdle && s.suppressIdle != nil {
+		s.suppressIdle.Store(true)
+	}
 	s.cancelStream = nil
 	s.mu.Unlock()
 
@@ -355,18 +365,22 @@ func (s *Supervisor) CaptureStill(ctx context.Context, controls protocol.CameraC
 	return out.Bytes(), nil
 }
 
-func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc, done chan struct{}, cmd protocol.StartStreamCommand, srtURL string, onState func(protocol.StreamStatus, string)) {
+func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc, done chan struct{}, suppressIdle *atomic.Bool, cmd protocol.StartStreamCommand, srtURL string, onState func(protocol.StreamStatus, string)) {
 	defer func() {
 		cancel()
 		s.clearStreamState(done)
 		close(done)
 	}()
 
-	if ctx.Err() != nil {
-		s.clearStreamState(done)
-		if onState != nil {
+	emitIdle := func() {
+		if onState != nil && (suppressIdle == nil || !suppressIdle.Load()) {
 			onState(protocol.StreamStatusIdle, "")
 		}
+	}
+
+	if ctx.Err() != nil {
+		s.clearStreamState(done)
+		emitIdle()
 		return
 	}
 
@@ -376,9 +390,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 
 	if ctx.Err() != nil {
 		s.clearStreamState(done)
-		if onState != nil {
-			onState(protocol.StreamStatusIdle, "")
-		}
+		emitIdle()
 		return
 	}
 
@@ -418,9 +430,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 		_ = pr.Close()
 		_ = pw.Close()
 		s.clearStreamState(done)
-		if onState != nil {
-			onState(protocol.StreamStatusIdle, "")
-		}
+		emitIdle()
 		return
 	}
 
@@ -442,9 +452,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 		_ = pw.Close()
 		terminateProcs(s.graceDuration(), ffProc)
 		s.clearStreamState(done)
-		if onState != nil {
-			onState(protocol.StreamStatusIdle, "")
-		}
+		emitIdle()
 		return
 	}
 
@@ -473,9 +481,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 	if ctx.Err() != nil {
 		teardown()
 		s.clearStreamState(done)
-		if onState != nil {
-			onState(protocol.StreamStatusIdle, "")
-		}
+		emitIdle()
 		return
 	}
 
@@ -489,9 +495,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 		confirmTimer.Stop()
 		teardown()
 		s.clearStreamState(done)
-		if onState != nil {
-			onState(protocol.StreamStatusIdle, "")
-		}
+		emitIdle()
 		return
 	case <-ffProc.done:
 		confirmTimer.Stop()
@@ -515,9 +519,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 	if exitedEarly {
 		s.clearStreamState(done)
 		if ctx.Err() != nil {
-			if onState != nil {
-				onState(protocol.StreamStatusIdle, "")
-			}
+			emitIdle()
 			return
 		}
 		detail := buildExitDetail(exitErr, vidErr.String(), ffErr.String())
@@ -532,9 +534,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 	if ctx.Err() != nil {
 		teardown()
 		s.clearStreamState(done)
-		if onState != nil {
-			onState(protocol.StreamStatusIdle, "")
-		}
+		emitIdle()
 		return
 	}
 
@@ -546,9 +546,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 	case <-ctx.Done():
 		teardown()
 		s.clearStreamState(done)
-		if onState != nil {
-			onState(protocol.StreamStatusIdle, "")
-		}
+		emitIdle()
 		return
 	case <-ffProc.done:
 		teardown()
@@ -566,9 +564,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 
 	s.clearStreamState(done)
 	if ctx.Err() != nil {
-		if onState != nil {
-			onState(protocol.StreamStatusIdle, "")
-		}
+		emitIdle()
 		return
 	}
 

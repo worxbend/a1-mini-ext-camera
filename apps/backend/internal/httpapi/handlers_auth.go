@@ -62,15 +62,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if username == "" || req.Password == "" || len(req.Password) > 1024 {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid username or password"})
+		return
+	}
 
 	user, err := s.deps.Store.GetUserByUsername(r.Context(), username)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			probe := req.Password
-			if probe == "" {
-				probe = "equalize-argon2id-timing"
-			}
-			_ = auth.VerifyPassword(probe, dummyArgon2PHCHash)
+			_ = auth.VerifyPassword(req.Password, dummyArgon2PHCHash)
 		}
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid username or password"})
 		return
@@ -157,13 +157,21 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.deps.Hub != nil {
+		s.deps.Hub.DisconnectBrowserUser(u.ID, newSessHash)
+	}
+
 	s.setSessionCookie(w, newPlain, expiresAt)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if cookie, err := r.Cookie(sessionCookieName); err == nil && cookie.Value != "" {
-		_ = s.deps.Store.DeleteSession(r.Context(), auth.HashToken(cookie.Value))
+		sessHash := auth.HashToken(cookie.Value)
+		_ = s.deps.Store.DeleteSession(r.Context(), sessHash)
+		if s.deps.Hub != nil {
+			s.deps.Hub.DisconnectBrowserSession(sessHash)
+		}
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,

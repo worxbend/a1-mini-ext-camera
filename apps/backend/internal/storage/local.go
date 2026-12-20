@@ -142,12 +142,12 @@ func (s *LocalStore) GetRange(_ context.Context, key string, br *ByteRange) (*Ob
 	var start, end int64
 	if br.Suffix < 0 {
 		_ = f.Close()
-		return nil, ErrRangeNotSatisfiable
+		return nil, &RangeNotSatisfiableError{TotalSize: total}
 	}
 	if br.Suffix > 0 {
 		if total == 0 {
 			_ = f.Close()
-			return nil, ErrRangeNotSatisfiable
+			return nil, &RangeNotSatisfiableError{TotalSize: total}
 		}
 		start = max(total-br.Suffix, 0)
 		end = total - 1
@@ -159,7 +159,7 @@ func (s *LocalStore) GetRange(_ context.Context, key string, br *ByteRange) (*Ob
 		}
 		if total == 0 || start < 0 || start >= total || end < start {
 			_ = f.Close()
-			return nil, ErrRangeNotSatisfiable
+			return nil, &RangeNotSatisfiableError{TotalSize: total}
 		}
 	}
 

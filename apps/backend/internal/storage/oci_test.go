@@ -3,13 +3,19 @@ package storage
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -72,8 +78,9 @@ type fakeOCIClient struct {
 	failPartNum      int
 	failPartErr      error
 	listPageSize     int
-	lastGetRangeHdr  string
-	forceGetRange416 bool
+	lastGetRangeHdr     string
+	forceGetRange416    bool
+	omit416ContentRange bool
 }
 
 func newFakeOCIClient() *fakeOCIClient {
@@ -145,23 +152,54 @@ func (f *fakeOCIClient) GetObject(_ context.Context, req objectstorage.GetObject
 	}
 	if req.Range != nil {
 		f.lastGetRangeHdr = *req.Range
+		make416 := func(msg string) (objectstorage.GetObjectResponse, error) {
+			resp := makeErrResp(http.StatusRequestedRangeNotSatisfiable)
+			if !f.omit416ContentRange {
+				resp.RawResponse.Header = http.Header{
+					"Content-Range": []string{fmt.Sprintf("bytes */%d", len(b))},
+				}
+			}
+			return resp, fakeServiceError{code: http.StatusRequestedRangeNotSatisfiable, msg: msg}
+		}
 		if f.forceGetRange416 {
-			return makeErrResp(http.StatusRequestedRangeNotSatisfiable), fakeServiceError{code: http.StatusRequestedRangeNotSatisfiable, msg: "invalid range"}
+			return make416("invalid range")
+		}
+		if len(b) == 0 {
+			return make416("empty")
 		}
 		var start, end int64
-		if strings.HasPrefix(*req.Range, "bytes=-") {
-			var suffix int64
-			_, _ = fmt.Sscanf(*req.Range, "bytes=-%d", &suffix)
-			if len(b) == 0 || suffix <= 0 {
-				return makeErrResp(http.StatusRequestedRangeNotSatisfiable), fakeServiceError{code: http.StatusRequestedRangeNotSatisfiable, msg: "empty"}
+		spec := strings.TrimPrefix(*req.Range, "bytes=")
+		if strings.HasPrefix(spec, "-") {
+			suffix, err := strconv.ParseInt(strings.TrimPrefix(spec, "-"), 10, 64)
+			if err != nil || suffix <= 0 {
+				return make416("invalid suffix")
 			}
 			start = max(int64(len(b))-suffix, 0)
 			end = int64(len(b)) - 1
+		} else if dashIdx := strings.IndexByte(spec, '-'); dashIdx >= 0 {
+			s, err1 := strconv.ParseInt(spec[:dashIdx], 10, 64)
+			if err1 != nil || s < 0 {
+				return make416("invalid start")
+			}
+			start = s
+			endPart := spec[dashIdx+1:]
+			if endPart == "" {
+				end = int64(len(b)) - 1
+			} else {
+				e, err2 := strconv.ParseInt(endPart, 10, 64)
+				if err2 != nil {
+					return make416("invalid end")
+				}
+				end = e
+			}
+			if end >= int64(len(b)) {
+				end = int64(len(b)) - 1
+			}
 		} else {
-			_, _ = fmt.Sscanf(*req.Range, "bytes=%d-%d", &start, &end)
+			return make416("malformed range")
 		}
-		if start < 0 || start >= int64(len(b)) || end < start || end >= int64(len(b)) {
-			return makeErrResp(http.StatusRequestedRangeNotSatisfiable), fakeServiceError{code: http.StatusRequestedRangeNotSatisfiable, msg: "out of bounds"}
+		if start < 0 || start >= int64(len(b)) || end < start {
+			return make416("out of bounds")
 		}
 		slice := b[start : end+1]
 		n := int64(len(slice))
@@ -173,7 +211,7 @@ func (f *fakeOCIClient) GetObject(_ context.Context, req objectstorage.GetObject
 		}, nil
 	}
 	n := int64(len(b))
-	var content io.ReadCloser = io.NopCloser(bytes.NewReader(b))
+	content := io.NopCloser(bytes.NewReader(b))
 	if f.getNilContent {
 		content = nil
 	}
@@ -753,6 +791,218 @@ func TestOCIStoreBodyClosureChunkedFallbackReadErrorAnd408And401Retries(t *testi
 		}
 		if fakeKey.putCalls != 1 {
 			t.Fatalf("api_key mode must not retry 401: putCalls=%d, want 1", fakeKey.putCalls)
+		}
+	})
+}
+
+func TestOCIStoreMultipartGuardsRetryClassificationAndRangeEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	t.Run("empty-reader and truncated-stream multipart uploads abort before commit", func(t *testing.T) {
+		fakeEmpty := newFakeOCIClient()
+		storeEmpty := &OCIStore{
+			client:             fakeEmpty,
+			namespace:          "ns",
+			bucket:             "bkt",
+			multipartThreshold: 10,
+			multipartPartSize:  10,
+		}
+		if err := storeEmpty.Put(ctx, "empty.mp4", bytes.NewReader(nil), 20, "video/mp4"); err == nil {
+			t.Fatal("expected empty-reader multipart upload to fail")
+		}
+		if len(fakeEmpty.abortedUploads) != 1 {
+			t.Fatalf("expected 1 abort for empty-reader multipart, got %d", len(fakeEmpty.abortedUploads))
+		}
+		if _, exists := fakeEmpty.objects["empty.mp4"]; exists {
+			t.Fatal("empty-reader multipart upload must not commit object")
+		}
+
+		fakeTrunc := newFakeOCIClient()
+		storeTrunc := &OCIStore{
+			client:             fakeTrunc,
+			namespace:          "ns",
+			bucket:             "bkt",
+			multipartThreshold: 20,
+			multipartPartSize:  10,
+		}
+		if err := storeTrunc.Put(ctx, "trunc.mp4", bytes.NewReader(bytes.Repeat([]byte("t"), 15)), 25, "video/mp4"); err == nil {
+			t.Fatal("expected truncated-stream multipart upload to fail")
+		}
+		if len(fakeTrunc.abortedUploads) != 1 {
+			t.Fatalf("expected 1 abort for truncated-stream multipart, got %d", len(fakeTrunc.abortedUploads))
+		}
+		if _, exists := fakeTrunc.objects["trunc.mp4"]; exists {
+			t.Fatal("truncated-stream multipart upload must not commit object")
+		}
+	})
+
+	t.Run("chunked spill upload switches cleanly to multipart and commits exact payload", func(t *testing.T) {
+		fake := newFakeOCIClient()
+		store := &OCIStore{
+			client:             fake,
+			namespace:          "ns",
+			bucket:             "bkt",
+			multipartThreshold: 64,
+			multipartPartSize:  12,
+			bufferRetryLimit:   8,
+		}
+		payload := []byte("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") // 62 bytes > partSize 12
+		if err := store.Put(ctx, "spill.bin", nonSeekableReader{r: bytes.NewReader(payload)}, -1, "application/octet-stream"); err != nil {
+			t.Fatalf("chunked spill upload failed: %v", err)
+		}
+		if fake.putCalls != 0 || fake.createCalls != 1 {
+			t.Fatalf("expected 0 PutObject and 1 multipart upload, got put=%d create=%d", fake.putCalls, fake.createCalls)
+		}
+		if !bytes.Equal(fake.objects["spill.bin"], payload) {
+			t.Fatalf("spill payload mismatch: got %q, want %q", string(fake.objects["spill.bin"]), string(payload))
+		}
+		if len(fake.abortedUploads) != 0 {
+			t.Fatalf("expected 0 aborts on successful spill, got %d", len(fake.abortedUploads))
+		}
+	})
+
+	t.Run("io.EOF and transient net.OpError retry while TLS url.Error fails fast", func(t *testing.T) {
+		// Retryable classification checks
+		for _, retryErr := range []error{
+			io.EOF,
+			&url.Error{Op: "Put", URL: "https://example.com", Err: io.EOF},
+			io.ErrUnexpectedEOF,
+			&net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset")},
+			&url.Error{Op: "Put", URL: "https://example.com", Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNRESET}},
+			fmt.Errorf("wrapped pipe: %w", syscall.EPIPE),
+			fmt.Errorf("wrapped aborted: %w", syscall.ECONNABORTED),
+			fakeNetError{msg: "timeout", timeout: true},
+		} {
+			if !isOCIRetryable(retryErr) {
+				t.Fatalf("expected %T (%v) to be retryable", retryErr, retryErr)
+			}
+		}
+
+		// Permanent TLS/x509 errors wrapped in *url.Error must NOT retry
+		tlsErrors := []error{
+			&url.Error{Op: "Put", URL: "https://example.com", Err: x509.UnknownAuthorityError{}},
+			&url.Error{Op: "Put", URL: "https://example.com", Err: x509.HostnameError{Host: "example.com"}},
+			&url.Error{Op: "Put", URL: "https://example.com", Err: x509.CertificateInvalidError{Reason: x509.Expired}},
+			&url.Error{Op: "Put", URL: "https://example.com", Err: tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}},
+			&url.Error{Op: "Put", URL: "https://example.com", Err: errors.New("unsupported protocol scheme")},
+			fakeNetError{msg: "non-timeout net err", timeout: false, temporary: true},
+		}
+		for _, permErr := range tlsErrors {
+			if isOCIRetryable(permErr) {
+				t.Fatalf("expected %T (%v) NOT to be retryable", permErr, permErr)
+			}
+		}
+
+		// End-to-end io.EOF retry on Put
+		fakeEOF := newFakeOCIClient()
+		fakeEOF.putErrs = []error{&url.Error{Op: "Put", URL: "https://example.com", Err: io.EOF}}
+		storeEOF := &OCIStore{client: fakeEOF, namespace: "ns", bucket: "bkt"}
+		if err := storeEOF.Put(ctx, "eof.bin", bytes.NewReader([]byte("ok")), 2, "text/plain"); err != nil {
+			t.Fatalf("expected io.EOF retry to succeed, got %v", err)
+		}
+		if fakeEOF.putCalls != 2 {
+			t.Fatalf("expected 2 PutObject calls for io.EOF retry, got %d", fakeEOF.putCalls)
+		}
+
+		// End-to-end *net.OpError retry on Put
+		fakeOp := newFakeOCIClient()
+		fakeOp.putErrs = []error{&net.OpError{Op: "write", Net: "tcp", Err: syscall.ECONNRESET}}
+		storeOp := &OCIStore{client: fakeOp, namespace: "ns", bucket: "bkt"}
+		if err := storeOp.Put(ctx, "operr.bin", bytes.NewReader([]byte("ok")), 2, "text/plain"); err != nil {
+			t.Fatalf("expected net.OpError retry to succeed, got %v", err)
+		}
+		if fakeOp.putCalls != 2 {
+			t.Fatalf("expected 2 PutObject calls for net.OpError retry, got %d", fakeOp.putCalls)
+		}
+
+		// End-to-end TLS *url.Error fast-fail (1 call, 0 retries)
+		fakeTLS := newFakeOCIClient()
+		fakeTLS.putErrs = []error{&url.Error{Op: "Put", URL: "https://example.com", Err: x509.UnknownAuthorityError{}}}
+		storeTLS := &OCIStore{client: fakeTLS, namespace: "ns", bucket: "bkt"}
+		if err := storeTLS.Put(ctx, "tls.bin", bytes.NewReader([]byte("ok")), 2, "text/plain"); err == nil {
+			t.Fatal("expected TLS error to fail")
+		}
+		if fakeTLS.putCalls != 1 {
+			t.Fatalf("TLS error must fast-fail without retries: putCalls=%d, want 1", fakeTLS.putCalls)
+		}
+	})
+
+	t.Run("GetRange open-ended, end-clamped, 416 TotalSize extraction, and zero-API-call invalid ByteRange rejection", func(t *testing.T) {
+		fake := newFakeOCIClient()
+		payload := []byte("0123456789abcdef") // 16 bytes
+		fake.objects["clip.mp4"] = payload
+		fake.objects["empty.mp4"] = []byte{}
+		store := &OCIStore{client: fake, namespace: "ns", bucket: "bkt"}
+
+		// Open-ended range: bytes=10-
+		stream, err := store.GetRange(ctx, "clip.mp4", &ByteRange{Start: 10, End: -1})
+		if err != nil {
+			t.Fatalf("open-ended GetRange failed: %v", err)
+		}
+		got, _ := io.ReadAll(stream.Body)
+		_ = stream.Body.Close()
+		if string(got) != "abcdef" || fake.lastGetRangeHdr != "bytes=10-" || !stream.Partial || stream.RangeStart != 10 || stream.RangeEnd != 15 || stream.TotalSize != 16 {
+			t.Fatalf("unexpected open-ended range result: got=%q hdr=%q stream=%+v", string(got), fake.lastGetRangeHdr, stream)
+		}
+
+		// End-clamped range: bytes=10-999 clamps to 10-15 per RFC 9110
+		stream, err = store.GetRange(ctx, "clip.mp4", &ByteRange{Start: 10, End: 999})
+		if err != nil {
+			t.Fatalf("end-clamped GetRange failed: %v", err)
+		}
+		got, _ = io.ReadAll(stream.Body)
+		_ = stream.Body.Close()
+		if string(got) != "abcdef" || fake.lastGetRangeHdr != "bytes=10-999" || stream.RangeStart != 10 || stream.RangeEnd != 15 || stream.TotalSize != 16 {
+			t.Fatalf("unexpected end-clamped range result: got=%q hdr=%q stream=%+v", string(got), fake.lastGetRangeHdr, stream)
+		}
+
+		// 416 Content-Range TotalSize extraction (non-empty and empty objects)
+		_, err = store.GetRange(ctx, "clip.mp4", &ByteRange{Start: 16, End: 20})
+		if !errors.Is(err, ErrRangeNotSatisfiable) {
+			t.Fatalf("expected ErrRangeNotSatisfiable, got %v", err)
+		}
+		var rns *RangeNotSatisfiableError
+		if !errors.As(err, &rns) || rns.TotalSize != 16 {
+			t.Fatalf("expected *RangeNotSatisfiableError{TotalSize: 16}, got %T (%v)", err, err)
+		}
+
+		_, err = store.GetRange(ctx, "empty.mp4", &ByteRange{Start: 0, End: -1})
+		if !errors.Is(err, ErrRangeNotSatisfiable) {
+			t.Fatalf("expected ErrRangeNotSatisfiable on empty object, got %v", err)
+		}
+		rns = nil
+		if !errors.As(err, &rns) || rns.TotalSize != 0 {
+			t.Fatalf("expected *RangeNotSatisfiableError{TotalSize: 0}, got %T (%v)", err, err)
+		}
+
+		// Fallback to plain ErrRangeNotSatisfiable when 416 lacks Content-Range header
+		fake.omit416ContentRange = true
+		_, err = store.GetRange(ctx, "clip.mp4", &ByteRange{Start: 99, End: 120})
+		fake.omit416ContentRange = false
+		if !errors.Is(err, ErrRangeNotSatisfiable) {
+			t.Fatalf("expected ErrRangeNotSatisfiable fallback, got %v", err)
+		}
+		rns = nil
+		if errors.As(err, &rns) {
+			t.Fatalf("expected plain ErrRangeNotSatisfiable when Content-Range absent, got %+v", rns)
+		}
+
+		// Zero-API-call rejection of invalid ByteRange values
+		callsBefore := fake.getCalls
+		for _, invalidBR := range []*ByteRange{
+			{Suffix: -1},
+			{Start: -1, End: 5},
+			{Start: -1, End: -1},
+			{Start: 10, End: 5},
+		} {
+			if _, err := store.GetRange(ctx, "clip.mp4", invalidBR); !errors.Is(err, ErrRangeNotSatisfiable) {
+				t.Fatalf("expected ErrRangeNotSatisfiable for %+v, got %v", invalidBR, err)
+			}
+		}
+		if fake.getCalls != callsBefore {
+			t.Fatalf("invalid ByteRange made %d OCI API calls, want 0", fake.getCalls-callsBefore)
 		}
 	})
 }

@@ -16,7 +16,8 @@ type startAttempt struct {
 	sessID     string
 	sender     EdgeSender
 	prevStatus protocol.StreamStatus
-	startGen   uint64
+	ctrlGen    uint64
+	requestID  string
 }
 
 func (h *Hub) isStreamDemandedLocked(cs *cameraState) bool {
@@ -69,28 +70,47 @@ func (h *Hub) prepareStartLocked(cs *cameraState, overrideCam *store.Camera, for
 	if resetRetry {
 		cs.retryAttempt = 0
 	}
-	cs.startGen++
+	cs.ctrlGen++
+	reqID := uuid.NewString()
 	attempt := &startAttempt{
 		cam:        cs.edge.camera,
 		cs:         cs,
 		sessID:     cs.edge.id,
 		sender:     cs.edge.sender,
 		prevStatus: cs.status,
-		startGen:   cs.startGen,
+		ctrlGen:    cs.ctrlGen,
+		requestID:  reqID,
 	}
 	cs.status = protocol.StreamStatusStarting
 	cs.statusDetail = ""
+	cs.startRequestID = reqID
+	cs.awaitingStartAck = true
 	cs.updatedAt = time.Now().UTC()
 	return attempt
 }
 
-// executeStart mints a short-lived SRT publish token, sends start_stream to the captured session sender,
-// and fences any error rollback to the captured session ID, sender, and start generation.
+// executeStart mints a short-lived SRT publish token, sends start_stream to the captured session sender
+// serialized by cs.cmdMu, and fences any error rollback to the captured session ID, sender, and generation.
 func (h *Hub) executeStart(attempt *startAttempt) error {
 	if attempt == nil {
 		return nil
 	}
 	cam := attempt.cam
+
+	attempt.cs.cmdMu.Lock()
+	h.mu.RLock()
+	stillCurrent := !h.closed &&
+		h.cameras[cam.ID] == attempt.cs &&
+		attempt.cs.edge != nil &&
+		attempt.cs.edge.id == attempt.sessID &&
+		attempt.cs.edge.sender == attempt.sender &&
+		attempt.cs.ctrlGen == attempt.ctrlGen
+	h.mu.RUnlock()
+	if !stillCurrent {
+		attempt.cs.cmdMu.Unlock()
+		return nil
+	}
+
 	pubToken := h.tokens.MintPublishToken(cam.ID, cam.StreamPath(), 5*time.Minute)
 	cmd := protocol.StartStreamCommand{
 		Profile:       cam.Profile,
@@ -103,7 +123,10 @@ func (h *Hub) executeStart(attempt *startAttempt) error {
 	}
 	h.broadcastStatus(cam.ID)
 
-	if err := sendCommandToSender(attempt.sender, protocol.TypeStartStream, "", cmd); err != nil {
+	err := sendCommandToSender(attempt.sender, protocol.TypeStartStream, attempt.requestID, cmd)
+	attempt.cs.cmdMu.Unlock()
+
+	if err != nil {
 		rolledBack := false
 		h.mu.Lock()
 		if st, exists := h.cameras[cam.ID]; exists &&
@@ -112,7 +135,7 @@ func (h *Hub) executeStart(attempt *startAttempt) error {
 			st.edge != nil &&
 			st.edge.id == attempt.sessID &&
 			st.edge.sender == attempt.sender &&
-			st.startGen == attempt.startGen &&
+			st.ctrlGen == attempt.ctrlGen &&
 			st.status == protocol.StreamStatusStarting {
 			if attempt.prevStatus == protocol.StreamStatusIdle && !h.isStreamDemandedLocked(st) {
 				st.status = protocol.StreamStatusIdle
@@ -120,6 +143,8 @@ func (h *Hub) executeStart(attempt *startAttempt) error {
 				st.status = protocol.StreamStatusError
 			}
 			st.statusDetail = err.Error()
+			st.awaitingStartAck = false
+			st.startRequestID = ""
 			if h.isStreamDemandedLocked(st) {
 				h.scheduleRetryLocked(st)
 			}
@@ -176,7 +201,10 @@ func (h *Hub) SyncCameraConfig(cam store.Camera) error {
 	var (
 		attempt    *startAttempt
 		sendUpdate bool
+		cs         *cameraState
+		sessID     string
 		sender     EdgeSender
+		ctrlGen    uint64
 	)
 
 	h.mu.Lock()
@@ -184,11 +212,12 @@ func (h *Hub) SyncCameraConfig(cam store.Camera) error {
 		h.mu.Unlock()
 		return nil
 	}
-	cs, ok := h.cameras[cam.ID]
-	if !ok || cs.edge == nil {
+	st, ok := h.cameras[cam.ID]
+	if !ok || st.edge == nil {
 		h.mu.Unlock()
 		return nil
 	}
+	cs = st
 	prevCam := cs.edge.camera
 	cs.edge.camera = cam
 
@@ -206,13 +235,16 @@ func (h *Hub) SyncCameraConfig(cam store.Camera) error {
 		h.scheduleIdleStopLocked(cam, cs)
 	}
 
-	isActiveStream := cs.status == protocol.StreamStatusLive || cs.status == protocol.StreamStatusStarting
 	switch {
-	case needStart || (profileOrControlsChanged && isActiveStream):
+	case needStart || (profileOrControlsChanged && h.isStreamDemandedLocked(cs)):
+		cancelTimer(&cs.idleTimer, &cs.idleGen)
 		attempt = h.prepareStartLocked(cs, &cam, true, true)
 	case profileOrControlsChanged:
-		sendUpdate = true
+		cs.ctrlGen++
+		ctrlGen = cs.ctrlGen
+		sessID = cs.edge.id
 		sender = cs.edge.sender
+		sendUpdate = true
 	}
 	h.mu.Unlock()
 
@@ -220,6 +252,20 @@ func (h *Hub) SyncCameraConfig(cam store.Camera) error {
 		return h.executeStart(attempt)
 	}
 	if sendUpdate {
+		cs.cmdMu.Lock()
+		defer cs.cmdMu.Unlock()
+
+		h.mu.RLock()
+		stillCurrent := !h.closed &&
+			h.cameras[cam.ID] == cs &&
+			cs.edge != nil &&
+			cs.edge.id == sessID &&
+			cs.edge.sender == sender &&
+			cs.ctrlGen == ctrlGen
+		h.mu.RUnlock()
+		if !stillCurrent {
+			return nil
+		}
 		return sendCommandToSender(sender, protocol.TypeUpdateControls, "", protocol.UpdateControlsCommand{
 			Profile:  cam.Profile,
 			Controls: cam.Controls,
@@ -251,37 +297,102 @@ func (h *Hub) StartStream(cam store.Camera) error {
 
 // StopStream tells a connected Pi to halt capture cleanly and cancels pending recovery retries.
 func (h *Hub) StopStream(camID string) error {
-	var sender EdgeSender
+	var (
+		cs            *cameraState
+		sessID        string
+		sender        EdgeSender
+		ctrlGen       uint64
+		statusChanged bool
+	)
 	h.mu.Lock()
-	if cs, ok := h.cameras[camID]; ok {
-		cancelTimer(&cs.retryTimer, &cs.retryGen)
-		cs.retryAttempt = 0
-		if cs.edge != nil {
-			sender = cs.edge.sender
+	if h.closed {
+		h.mu.Unlock()
+		return errors.New("camera edge agent is offline")
+	}
+	if st, ok := h.cameras[camID]; ok {
+		cancelTimer(&st.retryTimer, &st.retryGen)
+		st.retryAttempt = 0
+		if st.edge != nil {
+			cs = st
+			sessID = st.edge.id
+			sender = st.edge.sender
+			st.ctrlGen++
+			ctrlGen = st.ctrlGen
+			st.awaitingStartAck = false
+			st.startRequestID = ""
+			if st.status != protocol.StreamStatusIdle && st.status != protocol.StreamStatusStopping {
+				st.status = protocol.StreamStatusStopping
+				st.statusDetail = ""
+				st.updatedAt = time.Now().UTC()
+				statusChanged = true
+			}
 		}
 	}
 	h.mu.Unlock()
-	if sender == nil {
+
+	if cs == nil || sender == nil {
 		return errors.New("camera edge agent is offline")
+	}
+	if statusChanged {
+		h.broadcastStatus(camID)
+	}
+
+	cs.cmdMu.Lock()
+	defer cs.cmdMu.Unlock()
+
+	h.mu.RLock()
+	stillCurrent := !h.closed &&
+		h.cameras[camID] == cs &&
+		cs.edge != nil &&
+		cs.edge.id == sessID &&
+		cs.edge.sender == sender &&
+		cs.ctrlGen == ctrlGen
+	h.mu.RUnlock()
+	if !stillCurrent {
+		return nil
 	}
 	return sendCommandToSender(sender, protocol.TypeStopStream, "", nil)
 }
 
-// SetRecording updates the in-memory recording indicator, adjusts the idle-stop timer, and notifies browsers.
+// SetRecording updates the in-memory recording indicator, wakes/schedules idle-stop as needed, and notifies browsers.
 func (h *Hub) SetRecording(camID string, active bool) {
+	var attempt *startAttempt
+
 	h.mu.Lock()
-	cs := h.stateLocked(camID)
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	var cs *cameraState
+	if active {
+		cs = h.stateLocked(camID)
+	} else {
+		var ok bool
+		cs, ok = h.cameras[camID]
+		if !ok {
+			h.mu.Unlock()
+			return
+		}
+	}
 	cs.recording = active
 	cs.updatedAt = time.Now().UTC()
 	if active {
 		cancelTimer(&cs.idleTimer, &cs.idleGen)
+		if cs.edge != nil && (cs.status == protocol.StreamStatusIdle || cs.status == protocol.StreamStatusError || cs.status == protocol.StreamStatusStopping) {
+			attempt = h.prepareStartLocked(cs, nil, false, true)
+		}
 	} else if cs.edge != nil && !h.isStreamDemandedLocked(cs) {
 		cancelTimer(&cs.retryTimer, &cs.retryGen)
 		cs.retryAttempt = 0
 		h.scheduleIdleStopLocked(cs.edge.camera, cs)
 	}
 	h.mu.Unlock()
-	h.broadcastStatus(camID)
+
+	if attempt != nil {
+		_ = h.executeStart(attempt)
+	} else {
+		h.broadcastStatus(camID)
+	}
 }
 
 // SendCommand sends a typed command envelope with a fresh request ID to a connected Pi agent.

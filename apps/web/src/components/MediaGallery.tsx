@@ -66,6 +66,7 @@ export function MediaGallery(props: {
   const [editingId, setEditingId] = createSignal<string | null>(null);
   const [editingTitle, setEditingTitle] = createSignal("");
   const [savingTitle, setSavingTitle] = createSignal(false);
+  let savingTitleInFlight = false;
   const [backingUp, setBackingUp] = createSignal(false);
 
   // Memoize primitive query key so unrelated 1 Hz telemetry updates never re-fetch /api/v1/media.
@@ -145,11 +146,13 @@ export function MediaGallery(props: {
   };
 
   const commitRename = async (item: MediaItem) => {
+    if (savingTitle() || savingTitleInFlight) return;
     const nextTitle = editingTitle().trim();
     if (!nextTitle || nextTitle === item.title) {
       cancelRename();
       return;
     }
+    savingTitleInFlight = true;
     setSavingTitle(true);
     try {
       const res = await api.patchMedia(item.id, { title: nextTitle });
@@ -162,6 +165,7 @@ export function MediaGallery(props: {
     } catch (err) {
       props.onToast(err instanceof Error ? err.message : "Rename failed");
     } finally {
+      savingTitleInFlight = false;
       setSavingTitle(false);
     }
   };
@@ -336,9 +340,17 @@ export function MediaGallery(props: {
                           type="button"
                           disabled={savingTitle()}
                           onClick={() => void commitRename(item())}
-                          class="rounded bg-emerald-500 px-2 py-1 text-[10px] font-semibold text-zinc-950 hover:bg-emerald-400"
+                          class="rounded bg-emerald-500 px-2 py-1 text-[10px] font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
                         >
                           Save
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingTitle()}
+                          onClick={cancelRename}
+                          class="rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-[10px] text-zinc-300 hover:bg-zinc-700 disabled:opacity-50"
+                        >
+                          Cancel
                         </button>
                       </div>
                     </Show>

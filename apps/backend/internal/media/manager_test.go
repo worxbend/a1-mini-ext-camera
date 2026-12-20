@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/alerts"
 	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/auth"
 	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/hub"
 	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/storage"
@@ -1038,5 +1040,575 @@ func TestRunStagingWatcherInFlightUploadDrainOnShutdown(t *testing.T) {
 	}
 	if _, err := os.Stat(segPath); !os.IsNotExist(err) {
 		t.Fatalf("expected staged segment deleted after drained upload, err=%v", err)
+	}
+}
+
+type blockingContextTranscoder struct {
+	fakeTranscoder
+	started  chan struct{}
+	canceled chan struct{}
+}
+
+func (b *blockingContextTranscoder) AssembleTimelapse(ctx context.Context, _, outputPath string, _, _ int) error {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	select {
+	case b.canceled <- struct{}{}:
+	default:
+	}
+	return ctx.Err()
+}
+
+func TestTimelapseOwnershipRacesShutdownCancelAndManualProtection(t *testing.T) {
+	t.Parallel()
+
+	// 1. Concurrent ReconcileOrphanedTimelapses vs start/abort + concurrent manual-vs-PrintStarted protection.
+	tr := &fakeTranscoder{}
+	mgr, st, _, h, _ := newTestMediaEnv(t, tr)
+	ctx := context.Background()
+
+	cam, err := st.CreateCamera(ctx, "Race Cam", "race-cam", "hash-race")
+	if err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+	sessID := h.RegisterEdge(cam, &mockEdgeSender{})
+	liveEnv, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{Status: protocol.StreamStatusLive})
+	h.HandleEdgeEnvelope(cam.ID, sessID, liveEnv)
+
+	stopReconcile := make(chan struct{})
+	var recWG sync.WaitGroup
+	recWG.Add(1)
+	go func() {
+		defer recWG.Done()
+		for {
+			select {
+			case <-stopReconcile:
+				return
+			default:
+				mgr.ReconcileOrphanedTimelapses(ctx)
+			}
+		}
+	}()
+
+	for i := 0; i < 15; i++ {
+		if _, err := mgr.startTimelapseJob(cam, fmt.Sprintf("Print %d", i), "layer", 30, 24, false, false); err != nil {
+			t.Fatalf("startTimelapseJob %d: %v", i, err)
+		}
+		_ = mgr.stageTimelapseFrame(cam, "", 1, []byte("f1"))
+		_ = mgr.stageTimelapseFrame(cam, "", 2, []byte("f2"))
+		mgr.AbortCameraTimelapse(cam.ID)
+	}
+	close(stopReconcile)
+	recWG.Wait()
+
+	// None of the aborted jobs should have been mistakenly reconciled into durable timelapses.
+	items, err := st.ListMediaItems(ctx, store.MediaFilter{CameraID: cam.ID, Kind: "timelapse"})
+	if err != nil || len(items) != 0 {
+		t.Fatalf("expected 0 timelapses from concurrent abort+reconcile, got %d (err=%v)", len(items), err)
+	}
+
+	// Concurrent automatic startTimelapseJob / PrintStarted cannot supersede an active manual job.
+	manualSt, err := mgr.StartManualTimelapse(ctx, cam, protocol.StartTimelapseRequest{Title: "Operator Manual", TriggerMode: "layer"})
+	if err != nil {
+		t.Fatalf("StartManualTimelapse: %v", err)
+	}
+	var raceWG sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		raceWG.Add(1)
+		go func(idx int) {
+			defer raceWG.Done()
+			mgr.HandlePrintEvent(ctx, hub.PrintEvent{
+				Kind:   hub.PrintStarted,
+				Camera: cam,
+				State:  protocol.PrinterState{GCodeState: "RUNNING", SubtaskName: fmt.Sprintf("auto-%d.3mf", idx)},
+			})
+			_, _ = mgr.startTimelapseJob(cam, fmt.Sprintf("direct-auto-%d", idx), "layer", 30, 24, false, false)
+		}(i)
+	}
+	raceWG.Wait()
+	cur := mgr.ActiveTimelapse(cam.ID)
+	if cur == nil || !cur.Manual || cur.JobID != manualSt.JobID {
+		t.Fatalf("manual job was clobbered by concurrent PrintStarted: %+v", cur)
+	}
+	mgr.AbortCameraTimelapse(cam.ID)
+
+	// 2. Shutdown cancels/unblocks in-flight FinishManualTimelapse on a live caller context,
+	// and post-shutdown startTimelapseJob / FinishManualTimelapse reject while preserving framesDir.
+	blockTr := &blockingContextTranscoder{
+		started:  make(chan struct{}, 1),
+		canceled: make(chan struct{}, 1),
+	}
+	mgr2, st2, _, _, _ := newTestMediaEnv(t, blockTr)
+	cam2, _ := st2.CreateCamera(ctx, "Cancel Cam", "cancel-cam", "hash-c2")
+	cam3, _ := st2.CreateCamera(ctx, "Preserve Cam", "preserve-cam", "hash-c3")
+
+	job2, err := mgr2.startTimelapseJob(cam2, "InFlight", "layer", 30, 24, true, true)
+	if err != nil {
+		t.Fatalf("start job2: %v", err)
+	}
+	_ = mgr2.stageTimelapseFrame(cam2, job2.id, 1, []byte("f1"))
+	_ = mgr2.stageTimelapseFrame(cam2, job2.id, 2, []byte("f2"))
+
+	job3, err := mgr2.startTimelapseJob(cam3, "Preserved", "layer", 30, 24, true, true)
+	if err != nil {
+		t.Fatalf("start job3: %v", err)
+	}
+	_ = mgr2.stageTimelapseFrame(cam3, job3.id, 1, []byte("f1"))
+	_ = mgr2.stageTimelapseFrame(cam3, job3.id, 2, []byte("f2"))
+
+	finishErrCh := make(chan error, 1)
+	go func() {
+		// Live context.Background() caller (simulating HTTP request that hasn't timed out yet).
+		_, fErr := mgr2.FinishManualTimelapse(context.Background(), cam2, false)
+		finishErrCh <- fErr
+	}()
+
+	select {
+	case <-blockTr.started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for FinishManualTimelapse to enter AssembleTimelapse")
+	}
+
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer shutCancel()
+	if err := mgr2.Shutdown(shutCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected Shutdown DeadlineExceeded, got %v", err)
+	}
+	select {
+	case <-blockTr.canceled:
+	case <-time.After(time.Second):
+		t.Fatal("expected Shutdown to cancel in-flight FinishManualTimelapse work context")
+	}
+	if err := <-finishErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected FinishManualTimelapse to fail with context.Canceled, got %v", err)
+	}
+
+	// Post-shutdown startTimelapseJob and finishTimelapseJob reject immediately and preserve framesDir.
+	if _, err := mgr2.startTimelapseJob(cam2, "AfterShut", "layer", 30, 24, false, false); err == nil {
+		t.Fatal("expected startTimelapseJob to fail after Shutdown")
+	}
+	if _, err := mgr2.FinishManualTimelapse(context.Background(), cam3, false); err == nil {
+		t.Fatal("expected FinishManualTimelapse to fail after Shutdown")
+	}
+	if _, err := os.Stat(job3.framesDir); err != nil {
+		t.Fatalf("expected job3 framesDir preserved on disk after shutdown rejection, err=%v", err)
+	}
+}
+
+func TestHandleUploadedFrameIdleTimelapseMidPrintSubtaskBothModeAndThumbnailFFmpeg(t *testing.T) {
+	t.Parallel()
+
+	tr := &fakeTranscoder{rtspFrame: []byte("both-mode-frame")}
+	mgr, st, _, h, _ := newTestMediaEnv(t, tr)
+	mgr.intervalTickUnit = 4 * time.Millisecond // 5s clamped -> 20ms tick
+	ctx := context.Background()
+
+	cam, err := st.CreateCamera(ctx, "Upload Cam", "upload-cam", "hash-up")
+	if err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+	cam.TimelapseConfig = protocol.TimelapseConfig{
+		Enabled:     true,
+		TriggerMode: "both",
+		IntervalSec: 5,
+		OutputFPS:   24,
+	}
+	_ = st.UpdateCamera(ctx, cam)
+
+	// Idle edge sender that immediately handles capture_frame via HandleUploadedFrame.
+	var uploadBehavior atomic.Int32 // 0=ok, 1=empty error, 2=missing cam error
+	edge := &mockEdgeSender{
+		onSend: func(env protocol.Envelope) {
+			if env.Type != protocol.TypeCaptureFrame {
+				return
+			}
+			var cmd protocol.CaptureFrameCommand
+			if err := env.DecodePayload(&cmd); err != nil {
+				return
+			}
+			go func() {
+				tok, ok := mgr.tokens.ConsumeUploadToken(cmd.UploadToken)
+				if !ok {
+					return
+				}
+				switch uploadBehavior.Load() {
+				case 0:
+					_, _ = mgr.HandleUploadedFrame(ctx, cmd.UploadToken, tok, []byte("valid-idle-jpeg"))
+				case 1:
+					_, _ = mgr.HandleUploadedFrame(ctx, cmd.UploadToken, tok, nil)
+				case 2:
+					tok.CameraID = "nonexistent-camera-id"
+					_, _ = mgr.HandleUploadedFrame(ctx, cmd.UploadToken, tok, []byte("jpeg"))
+				}
+			}()
+		},
+	}
+	sessID := h.RegisterEdge(cam, edge)
+
+	// 1. HandleUploadedFrame success unblocks CaptureSnapshot promptly.
+	start := time.Now()
+	snap, err := mgr.CaptureSnapshot(ctx, cam)
+	if err != nil || snap.Kind != "snapshot" {
+		t.Fatalf("idle CaptureSnapshot failed: item=%+v err=%v", snap, err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("idle CaptureSnapshot took too long: %s", time.Since(start))
+	}
+
+	// 2. Early empty-frame error notifies pending CaptureSnapshot fast (no 15s wait).
+	uploadBehavior.Store(1)
+	start = time.Now()
+	if _, err := mgr.CaptureSnapshot(ctx, cam); err == nil || !strings.Contains(err.Error(), "empty frame") {
+		t.Fatalf("expected fast empty-frame error, got %v", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("early empty-frame error timed out: %s", time.Since(start))
+	}
+
+	// 3. Early GetCamera error notifies pending CaptureSnapshot fast.
+	uploadBehavior.Store(2)
+	start = time.Now()
+	if _, err := mgr.CaptureSnapshot(ctx, cam); err == nil || !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected fast store.ErrNotFound error, got %v", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("early GetCamera error timed out: %s", time.Since(start))
+	}
+
+	// 4. Mid-print LayerAdvanced recovery (no prior PrintStarted) preserves SubtaskName
+	// AND idle timelapse upload routes through HandleUploadedFrame -> stageTimelapseFrame.
+	uploadBehavior.Store(0)
+	mgr.HandlePrintEvent(ctx, hub.PrintEvent{
+		Kind:   hub.LayerAdvanced,
+		Camera: cam,
+		State:  protocol.PrinterState{GCodeState: "RUNNING", SubtaskName: "midprint_benchy.3mf", LayerNum: 7},
+	})
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if cur := mgr.ActiveTimelapse(cam.ID); cur != nil && cur.FrameCount >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cur := mgr.ActiveTimelapse(cam.ID)
+	if cur == nil || cur.SubtaskName != "midprint_benchy.3mf" || cur.FrameCount < 1 {
+		t.Fatalf("expected mid-print LayerAdvanced job with preserved SubtaskName and >=1 frame, got %+v", cur)
+	}
+
+	// 5. Concurrent "both" trigger mode (interval ticks + LayerAdvanced) under -race while streaming live.
+	liveEnv, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{Status: protocol.StreamStatusLive})
+	h.HandleEdgeEnvelope(cam.ID, sessID, liveEnv)
+
+	var layerWG sync.WaitGroup
+	for layer := 8; layer <= 15; layer++ {
+		layer := layer
+		layerWG.Add(1)
+		go func() {
+			defer layerWG.Done()
+			mgr.HandlePrintEvent(ctx, hub.PrintEvent{
+				Kind:   hub.LayerAdvanced,
+				Camera: cam,
+				State:  protocol.PrinterState{GCodeState: "RUNNING", SubtaskName: "midprint_benchy.3mf", LayerNum: layer},
+			})
+		}()
+	}
+	time.Sleep(70 * time.Millisecond)
+	layerWG.Wait()
+
+	cur = mgr.ActiveTimelapse(cam.ID)
+	if cur == nil || cur.FrameCount < 9 {
+		t.Fatalf("expected combined layer+interval frames in 'both' mode, got %+v", cur)
+	}
+	mgr.AbortCameraTimelapse(cam.ID)
+
+	// 6. FFmpeg.GenerateThumbnail CLI args and secret redaction.
+	tmp := t.TempDir()
+	argsFile := filepath.Join(tmp, "thumb-args.txt")
+	okScript := filepath.Join(tmp, "thumb-ok.sh")
+	_ = os.WriteFile(okScript, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > \""+argsFile+"\"\n"), 0o755)
+	ff := NewFFmpeg(okScript, "SECRET_THUMB_TOKEN")
+	if err := ff.GenerateThumbnail(ctx, "/in/clip.mp4", "/out/thumb.jpg"); err != nil {
+		t.Fatalf("GenerateThumbnail: %v", err)
+	}
+	rawArgs, _ := os.ReadFile(argsFile)
+	gotArgs := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	wantArgs := []string{"-hide_banner", "-loglevel", "error", "-y", "-i", "/in/clip.mp4", "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5", "/out/thumb.jpg"}
+	if len(gotArgs) != len(wantArgs) {
+		t.Fatalf("GenerateThumbnail args=%v, want %v", gotArgs, wantArgs)
+	}
+	for i := range wantArgs {
+		if gotArgs[i] != wantArgs[i] {
+			t.Fatalf("GenerateThumbnail arg[%d]=%q, want %q (all=%v)", i, gotArgs[i], wantArgs[i], gotArgs)
+		}
+	}
+
+	errScript := filepath.Join(tmp, "thumb-err.sh")
+	_ = os.WriteFile(errScript, []byte("#!/bin/sh\necho \"failed with SECRET_THUMB_TOKEN\" >&2\nexit 1\n"), 0o755)
+	ffErr := NewFFmpeg(errScript, "SECRET_THUMB_TOKEN")
+	if err := ffErr.GenerateThumbnail(ctx, "/in/clip.mp4", "/out/thumb.jpg"); err == nil {
+		t.Fatal("expected GenerateThumbnail error")
+	} else if strings.Contains(err.Error(), "SECRET_THUMB_TOKEN") || !strings.Contains(err.Error(), "[REDACTED]") {
+		t.Fatalf("GenerateThumbnail error did not redact secret: %v", err)
+	}
+}
+
+type selectiveDeleteMediaStore struct {
+	storage.MediaStore
+	mu      sync.Mutex
+	onDel   func(key string) error
+	deleted []string
+}
+
+func (s *selectiveDeleteMediaStore) Delete(ctx context.Context, key string) error {
+	s.mu.Lock()
+	fn := s.onDel
+	s.mu.Unlock()
+	if fn != nil {
+		if err := fn(key); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	s.deleted = append(s.deleted, key)
+	s.mu.Unlock()
+	return s.MediaStore.Delete(ctx, key)
+}
+
+func TestDeleteMediaQuotaEdgeCasesAndPostPruneQuotaWarn(t *testing.T) {
+	t.Parallel()
+
+	tr := &fakeTranscoder{}
+	mgr, st, ms, _, _ := newTestMediaEnv(t, tr)
+	ctx := context.Background()
+
+	var alertEventsMu sync.Mutex
+	var alertEvents []protocol.BrowserEvent
+	alertEng := alerts.NewEngine(st, slog.New(slog.NewTextHandler(io.Discard, nil)), func(ev protocol.BrowserEvent) {
+		alertEventsMu.Lock()
+		alertEvents = append(alertEvents, ev)
+		alertEventsMu.Unlock()
+	})
+	mgr.alerts = alertEng
+
+	cam, err := st.CreateCamera(ctx, "Quota Cam", "quota-cam", "hash-q")
+	if err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+
+	// 1. DeleteMedia deletes both ObjectKey and ThumbKey, treats storage.ErrNotFound as success,
+	// warns on non-NotFound thumb error without failing DB delete, and tolerates nil hub.
+	selMS := &selectiveDeleteMediaStore{MediaStore: ms}
+	mgr.mediaStore = selMS
+
+	obj1 := "cameras/quota-cam/timelapses/2026/12/a.mp4"
+	thumb1 := "cameras/quota-cam/timelapses/2026/12/a.jpg"
+	_ = ms.Put(ctx, obj1, bytes.NewReader([]byte("mp4")), 3, "video/mp4")
+	_ = ms.Put(ctx, thumb1, bytes.NewReader([]byte("jpg")), 3, "image/jpeg")
+	it1, _ := st.CreateMediaItem(ctx, store.MediaItem{
+		CameraID: cam.ID, Kind: "timelapse", Title: "T1", ObjectKey: obj1, ThumbKey: thumb1, ContentType: "video/mp4", SizeBytes: 3,
+	})
+	if err := mgr.DeleteMedia(ctx, it1.ID); err != nil {
+		t.Fatalf("DeleteMedia with thumb: %v", err)
+	}
+	if _, err := ms.Head(ctx, thumb1); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("expected thumbnail deleted, err=%v", err)
+	}
+
+	// Missing remote object + failing thumbnail delete + nil hub still succeeds and removes SQLite row.
+	savedHub := mgr.hub
+	mgr.hub = nil
+	selMS.mu.Lock()
+	selMS.onDel = func(key string) error {
+		if strings.HasSuffix(key, ".jpg") {
+			return errors.New("transient thumb error")
+		}
+		return storage.ErrNotFound
+	}
+	selMS.mu.Unlock()
+	it2, _ := st.CreateMediaItem(ctx, store.MediaItem{
+		CameraID: cam.ID, Kind: "timelapse", Title: "T2", ObjectKey: "cameras/quota-cam/timelapses/2026/12/missing.mp4",
+		ThumbKey: "cameras/quota-cam/timelapses/2026/12/thumb.jpg", ContentType: "video/mp4", SizeBytes: 10,
+	})
+	if err := mgr.DeleteMedia(ctx, it2.ID); err != nil {
+		t.Fatalf("DeleteMedia with NotFound object + thumb warn + nil hub failed: %v", err)
+	}
+	if _, err := st.GetMediaItem(ctx, it2.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected DB row removed, err=%v", err)
+	}
+	mgr.hub = savedHub
+	selMS.mu.Lock()
+	selMS.onDel = nil
+	selMS.mu.Unlock()
+
+	// 2. EnforceQuota post-prune quota_warn evaluation:
+	// Quota = 100 bytes; 3 unpinned 40-byte items (total=120 > 100).
+	// Pruning removes 1 oldest item -> post-prune total=80 (80% < 90% threshold) -> NO quota_warn!
+	mgr.quotaBytes = 100
+	baseT := time.Now().UTC().Add(-time.Hour)
+	for i := 0; i < 3; i++ {
+		k := fmt.Sprintf("cameras/quota-cam/snapshots/2026/12/s%d.jpg", i)
+		_ = ms.Put(ctx, k, bytes.NewReader(make([]byte, 40)), 40, "image/jpeg")
+		_, _ = st.CreateMediaItem(ctx, store.MediaItem{
+			CameraID: cam.ID, Kind: "snapshot", Title: fmt.Sprintf("S%d", i),
+			ObjectKey: k, ThumbKey: k, ContentType: "image/jpeg", SizeBytes: 40,
+			CreatedAt: baseT.Add(time.Duration(i) * time.Minute),
+		})
+	}
+	mgr.EnforceQuota(ctx)
+	totalAfter, _ := st.TotalMediaBytes(ctx)
+	if totalAfter != 80 {
+		t.Fatalf("totalAfter=%d, want 80", totalAfter)
+	}
+	alertEventsMu.Lock()
+	if len(alertEvents) != 0 {
+		t.Fatalf("expected 0 quota_warn alerts when post-prune usage is 80%%, got %d", len(alertEvents))
+	}
+	alertEventsMu.Unlock()
+
+	// 3. Concurrent delete during EnforceQuota (store.ErrNotFound on oldest candidate) must NOT stall pruning!
+	// Add 2 more 40-byte items (total = 160 > 100). Intercept Delete of the oldest item's key to delete the DB row
+	// before DeleteMedia finishes -> DeleteMedia returns store.ErrNotFound, and EnforceQuota must continue pruning!
+	for i := 3; i < 5; i++ {
+		k := fmt.Sprintf("cameras/quota-cam/snapshots/2026/12/s%d.jpg", i)
+		_ = ms.Put(ctx, k, bytes.NewReader(make([]byte, 40)), 40, "image/jpeg")
+		_, _ = st.CreateMediaItem(ctx, store.MediaItem{
+			CameraID: cam.ID, Kind: "snapshot", Title: fmt.Sprintf("S%d", i),
+			ObjectKey: k, ThumbKey: k, ContentType: "image/jpeg", SizeBytes: 40,
+			CreatedAt: baseT.Add(time.Duration(i) * time.Minute),
+		})
+	}
+	cands, _ := st.ListUnpinnedOldest(ctx, 1)
+	if len(cands) != 1 {
+		t.Fatalf("expected oldest candidate, got %d", len(cands))
+	}
+	raceItem := cands[0]
+	var triggeredOnce atomic.Bool
+	selMS.mu.Lock()
+	selMS.onDel = func(key string) error {
+		if key == raceItem.ObjectKey && triggeredOnce.CompareAndSwap(false, true) {
+			// Simulate concurrent user delete removing the row right before DeleteMediaItem runs.
+			_ = st.DeleteMediaItem(ctx, raceItem.ID)
+		}
+		return nil
+	}
+	selMS.mu.Unlock()
+	mgr.EnforceQuota(ctx)
+	selMS.mu.Lock()
+	selMS.onDel = nil
+	selMS.mu.Unlock()
+
+	totalAfterRace, _ := st.TotalMediaBytes(ctx)
+	if totalAfterRace > mgr.quotaBytes {
+		t.Fatalf("EnforceQuota stalled after concurrent delete: totalAfterRace=%d > quota=%d", totalAfterRace, mgr.quotaBytes)
+	}
+
+	// 4. All-pinned stop condition + post-prune quota_warn firing when pinned usage >= 90%.
+	remItems, _ := st.ListMediaItems(ctx, store.MediaFilter{CameraID: cam.ID})
+	for _, it := range remItems {
+		_, _ = st.UpdateMediaItem(ctx, it.ID, it.Title, true)
+	}
+	pinKey := "cameras/quota-cam/snapshots/2026/12/pinned-big.jpg"
+	_ = ms.Put(ctx, pinKey, bytes.NewReader(make([]byte, 50)), 50, "image/jpeg")
+	_, _ = st.CreateMediaItem(ctx, store.MediaItem{
+		CameraID: cam.ID, Kind: "snapshot", Title: "PinnedBig",
+		ObjectKey: pinKey, ThumbKey: pinKey, ContentType: "image/jpeg", SizeBytes: 50, Pinned: true,
+	})
+	// Total is now > 100 and 100% pinned -> EnforceQuota must stop cleanly and fire quota_warn!
+	mgr.EnforceQuota(ctx)
+	alertEventsMu.Lock()
+	gotAlerts := len(alertEvents)
+	alertEventsMu.Unlock()
+	if gotAlerts != 1 {
+		t.Fatalf("expected 1 post-prune quota_warn alert when pinned usage >= 90%%, got %d", gotAlerts)
+	}
+}
+
+func TestBackupUTCDayBoundarySingleRetentionAndShutdownCancel(t *testing.T) {
+	t.Parallel()
+
+	tr := &fakeTranscoder{}
+	mgr, _, ms, _, _ := newTestMediaEnv(t, tr)
+	mgr.backupKeepDays = 3
+	ctx := context.Background()
+
+	// 1. Single expired backup must be retained even if far past BackupKeepDays.
+	ancientKey := storage.BuildBackupKey("", time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC))
+	strayKey := storage.BuildBackupPrefix("") + "README.txt"
+	zeroDateKey := storage.BuildBackupPrefix("") + "a1cam-0001-01-01.db.zst"
+	for _, k := range []string{ancientKey, strayKey, zeroDateKey} {
+		if err := ms.Put(ctx, k, bytes.NewReader([]byte("x")), 1, "application/octet-stream"); err != nil {
+			t.Fatalf("Put %s: %v", k, err)
+		}
+	}
+	if err := mgr.pruneOldBackups(ctx, time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("pruneOldBackups single: %v", err)
+	}
+	for _, k := range []string{ancientKey, strayKey, zeroDateKey} {
+		if _, err := ms.Head(ctx, k); err != nil {
+			t.Fatalf("expected %s retained, err=%v", k, err)
+		}
+	}
+
+	// 2. Deterministic UTC day-boundary retention across early morning (00:01Z) and late night (23:59Z).
+	for _, ts := range []time.Time{
+		time.Date(2026, 12, 20, 0, 1, 0, 0, time.UTC),
+		time.Date(2026, 12, 20, 23, 59, 59, 0, time.UTC),
+	} {
+		subMS, _ := storage.NewLocalStore(filepath.Join(t.TempDir(), "objs"))
+		subMgr := NewManager(Options{MediaStore: subMS, BackupKeepDays: 3, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+		// Seed 5 consecutive days: Dec 16, 17, 18, 19, 20.
+		for day := 16; day <= 20; day++ {
+			k := storage.BuildBackupKey("", time.Date(2026, 12, day, 0, 0, 0, 0, time.UTC))
+			_ = subMS.Put(ctx, k, bytes.NewReader([]byte("zst")), 3, "application/zstd")
+		}
+		if err := subMgr.pruneOldBackups(ctx, ts); err != nil {
+			t.Fatalf("pruneOldBackups(%s): %v", ts, err)
+		}
+		// KeepDays=3 on Dec 20 -> keeps Dec 18, 19, 20 (exactly 3) and prunes Dec 16, 17!
+		for day := 16; day <= 20; day++ {
+			k := storage.BuildBackupKey("", time.Date(2026, 12, day, 0, 0, 0, 0, time.UTC))
+			_, err := subMS.Head(ctx, k)
+			shouldExist := day >= 18
+			if shouldExist && err != nil {
+				t.Fatalf("at %s: expected day %d kept, err=%v", ts.Format(time.RFC3339), day, err)
+			}
+			if !shouldExist && !errors.Is(err, storage.ErrNotFound) {
+				t.Fatalf("at %s: expected day %d pruned, err=%v", ts.Format(time.RFC3339), day, err)
+			}
+		}
+		shutCtx, cancel := context.WithTimeout(ctx, time.Second)
+		_ = subMgr.Shutdown(shutCtx)
+		cancel()
+	}
+
+	// 3. Shutdown cancels an in-flight RunDailyBackup running on a live caller context.
+	bp := &blockingPutMediaStore{
+		MediaStore: ms,
+		putStarted: make(chan struct{}, 1),
+		allowPut:   make(chan struct{}),
+	}
+	mgr.mediaStore = bp
+
+	backupErrCh := make(chan error, 1)
+	go func() {
+		backupErrCh <- mgr.RunDailyBackup(context.Background())
+	}()
+	select {
+	case <-bp.putStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for RunDailyBackup to enter MediaStore.Put")
+	}
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	if err := mgr.Shutdown(shutCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected Shutdown DeadlineExceeded on hung backup, got %v", err)
+	}
+	if err := <-backupErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected RunDailyBackup canceled on Shutdown expiry, got %v", err)
 	}
 }

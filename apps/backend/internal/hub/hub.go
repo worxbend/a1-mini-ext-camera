@@ -61,27 +61,38 @@ type edgeSession struct {
 	sender EdgeSender
 }
 
+type browserSub struct {
+	ch          chan protocol.BrowserEvent
+	userID      string
+	sessionHash string
+}
+
 type cameraState struct {
-	edge         *edgeSession
-	status       protocol.StreamStatus
-	statusDetail string
-	recording    bool
-	hello        *protocol.HelloPayload
-	telemetry    *protocol.PiTelemetry
-	printer      *protocol.PrinterState
-	updatedAt    time.Time
-	viewers      map[string]time.Time
-	idleTimer    *time.Timer
-	idleGen      uint64
-	offlineTimer *time.Timer
-	offlineGen   uint64
-	retryTimer   *time.Timer
-	retryGen     uint64
-	retryAttempt int
-	startGen     uint64
-	wasOnline    bool
-	hookCh       chan func()
-	hookClosed   bool
+	cmdMu                      sync.Mutex // per-camera command serialization mutex; ALWAYS acquire outside h.mu
+	edge                       *edgeSession
+	status                     protocol.StreamStatus
+	statusDetail               string
+	recording                  bool
+	hello                      *protocol.HelloPayload
+	telemetry                  *protocol.PiTelemetry
+	printer                    *protocol.PrinterState
+	lastKnownPrinter           *protocol.PrinterState
+	disconnectedSinceLastKnown bool
+	updatedAt                  time.Time
+	viewers                    map[string]time.Time
+	idleTimer                  *time.Timer
+	idleGen                    uint64
+	offlineTimer               *time.Timer
+	offlineGen                 uint64
+	retryTimer                 *time.Timer
+	retryGen                   uint64
+	retryAttempt               int
+	ctrlGen                    uint64
+	startRequestID             string
+	awaitingStartAck           bool
+	wasOnline                  bool
+	hookCh                     chan func()
+	hookClosed                 bool
 }
 
 // Hooks lets higher layers (media/timelapse manager, alert engine) subscribe to hub domain events.
@@ -96,7 +107,7 @@ type Hooks struct {
 type Hub struct {
 	mu            sync.RWMutex
 	cameras       map[string]*cameraState
-	browsers      map[string]chan protocol.BrowserEvent
+	browsers      map[string]*browserSub
 	tokens        *auth.TokenManager
 	srtPublicAddr string
 	srtPassphrase string
@@ -123,7 +134,7 @@ func New(tokens *auth.TokenManager, srtPublicAddr, srtPassphrase string, idleGra
 	}
 	return &Hub{
 		cameras:       make(map[string]*cameraState),
-		browsers:      make(map[string]chan protocol.BrowserEvent),
+		browsers:      make(map[string]*browserSub),
 		tokens:        tokens,
 		srtPublicAddr: srtPublicAddr,
 		srtPassphrase: srtPassphrase,
@@ -260,9 +271,9 @@ func (h *Hub) Close() {
 			close(cs.hookCh)
 		}
 	}
-	for id, ch := range h.browsers {
+	for id, sub := range h.browsers {
 		delete(h.browsers, id)
-		close(ch)
+		close(sub.ch)
 	}
 	h.mu.Unlock()
 

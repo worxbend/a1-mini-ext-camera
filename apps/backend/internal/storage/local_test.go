@@ -43,6 +43,12 @@ func TestBuildObjectAndBackupKeys(t *testing.T) {
 			t.Fatalf("expected BuildCameraPrefix to reject camera slug %q", badSlug)
 		}
 	}
+
+	for _, badName := range []string{"", "   ", ".", "..", "dir/..", "/", `a\b.jpg`, `..\escape.jpg`, `\`} {
+		if _, err := BuildObjectKey("prod", "a1-mini", MediaKindSnapshots, ts, badName); err == nil {
+			t.Fatalf("expected BuildObjectKey to reject filename %q", badName)
+		}
+	}
 }
 
 func TestLocalStorePutGetRangeListAndDirectoryRejection(t *testing.T) {
@@ -120,21 +126,25 @@ func TestLocalStorePutGetRangeListAndDirectoryRejection(t *testing.T) {
 	}
 
 	// Unsatisfiable ranges (empty object, out of bounds, inverted bounds, negative suffix)
-	if _, err := store.GetRange(ctx, "cameras/a1-mini/snapshots/2026/12/empty.jpg", &ByteRange{Suffix: 5}); !errors.Is(err, ErrRangeNotSatisfiable) {
-		t.Fatalf("expected ErrRangeNotSatisfiable on empty object suffix, got %v", err)
+	assert416 := func(name, objKey string, br *ByteRange, wantTotal int64) {
+		t.Helper()
+		_, err := store.GetRange(ctx, objKey, br)
+		if !errors.Is(err, ErrRangeNotSatisfiable) {
+			t.Fatalf("%s: expected ErrRangeNotSatisfiable, got %v", name, err)
+		}
+		var rns *RangeNotSatisfiableError
+		if !errors.As(err, &rns) {
+			t.Fatalf("%s: expected *RangeNotSatisfiableError, got %T (%v)", name, err, err)
+		}
+		if rns.TotalSize != wantTotal {
+			t.Fatalf("%s: TotalSize = %d, want %d", name, rns.TotalSize, wantTotal)
+		}
 	}
-	if _, err := store.GetRange(ctx, "cameras/a1-mini/snapshots/2026/12/empty.jpg", &ByteRange{Start: 0, End: 0}); !errors.Is(err, ErrRangeNotSatisfiable) {
-		t.Fatalf("expected ErrRangeNotSatisfiable on empty object start=0, got %v", err)
-	}
-	if _, err := store.GetRange(ctx, key, &ByteRange{Start: 16, End: 20}); !errors.Is(err, ErrRangeNotSatisfiable) {
-		t.Fatalf("expected ErrRangeNotSatisfiable past EOF, got %v", err)
-	}
-	if _, err := store.GetRange(ctx, key, &ByteRange{Start: 10, End: 5}); !errors.Is(err, ErrRangeNotSatisfiable) {
-		t.Fatalf("expected ErrRangeNotSatisfiable inverted range, got %v", err)
-	}
-	if _, err := store.GetRange(ctx, key, &ByteRange{Suffix: -1}); !errors.Is(err, ErrRangeNotSatisfiable) {
-		t.Fatalf("expected ErrRangeNotSatisfiable negative suffix, got %v", err)
-	}
+	assert416("empty suffix", "cameras/a1-mini/snapshots/2026/12/empty.jpg", &ByteRange{Suffix: 5}, 0)
+	assert416("empty start=0", "cameras/a1-mini/snapshots/2026/12/empty.jpg", &ByteRange{Start: 0, End: 0}, 0)
+	assert416("past EOF", key, &ByteRange{Start: 16, End: 20}, 16)
+	assert416("inverted range", key, &ByteRange{Start: 10, End: 5}, 16)
+	assert416("negative suffix", key, &ByteRange{Suffix: -1}, 16)
 
 	// List with prefix filtering and normalized slash keys
 	camPrefix, err := BuildCameraPrefix("", "a1-mini")

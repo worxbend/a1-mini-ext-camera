@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -54,8 +55,11 @@ func (h *Hub) RegisterEdge(cam store.Camera, sender EdgeSender) string {
 	cancelTimer(&cs.retryTimer, &cs.retryGen)
 	cs.retryAttempt = 0
 	cs.edge = &edgeSession{id: sessID, camera: cam, sender: sender}
+	cs.ctrlGen++
 	cs.status = protocol.StreamStatusIdle
 	cs.statusDetail = ""
+	cs.startRequestID = ""
+	cs.awaitingStartAck = false
 	cs.updatedAt = time.Now().UTC()
 	hooks := h.hooks
 	if !cs.wasOnline {
@@ -100,8 +104,15 @@ func (h *Hub) UnregisterEdge(cam store.Camera, sessID string) {
 
 func (h *Hub) detachEdgeLocked(liveCam store.Camera, cs *cameraState) {
 	cs.edge = nil
+	cs.ctrlGen++
 	cs.status = protocol.StreamStatusIdle
+	cs.statusDetail = ""
+	cs.startRequestID = ""
+	cs.awaitingStartAck = false
 	cs.recording = false
+	if cs.lastKnownPrinter != nil {
+		cs.disconnectedSinceLastKnown = true
+	}
 	cs.updatedAt = time.Now().UTC()
 	cancelTimer(&cs.idleTimer, &cs.idleGen)
 	cancelTimer(&cs.retryTimer, &cs.retryGen)
@@ -222,6 +233,11 @@ func (h *Hub) HandleEdgeEnvelope(camID, sessID string, env protocol.Envelope) {
 	case protocol.TypeStreamState:
 		var st protocol.StreamStateEvent
 		if err := env.DecodePayload(&st); err != nil {
+			h.logger.Warn("edge reported malformed stream_state payload", "camera", cam.Slug, "error", err)
+			return
+		}
+		if err := st.Validate(); err != nil {
+			h.logger.Warn("edge reported invalid stream_state payload", "camera", cam.Slug, "error", err)
 			return
 		}
 		var refreshAttempt *startAttempt
@@ -231,18 +247,36 @@ func (h *Hub) HandleEdgeEnvelope(camID, sessID string, env protocol.Envelope) {
 			h.mu.Unlock()
 			return
 		}
+		if st.Status == protocol.StreamStatusIdle &&
+			st.Detail == "" &&
+			cs.status == protocol.StreamStatusStarting &&
+			cs.awaitingStartAck &&
+			h.isStreamDemandedLocked(cs) {
+			h.mu.Unlock()
+			return
+		}
 		cs.status = st.Status
 		cs.statusDetail = st.Detail
 		cs.updatedAt = now
 		switch st.Status {
+		case protocol.StreamStatusStarting:
+			cs.awaitingStartAck = false
 		case protocol.StreamStatusLive:
+			cs.awaitingStartAck = false
+			cs.startRequestID = ""
 			cancelTimer(&cs.retryTimer, &cs.retryGen)
 			cs.retryAttempt = 0
 		case protocol.StreamStatusIdle:
+			cs.awaitingStartAck = false
+			cs.startRequestID = ""
 			if st.Detail == "token_refresh" && h.isStreamDemandedLocked(cs) {
 				refreshAttempt = h.prepareStartLocked(cs, nil, true, true)
 			}
+		case protocol.StreamStatusStopping:
+			cs.awaitingStartAck = false
 		case protocol.StreamStatusError:
+			cs.awaitingStartAck = false
+			cs.startRequestID = ""
 			if h.isStreamDemandedLocked(cs) {
 				h.scheduleRetryLocked(cs)
 			}
@@ -294,20 +328,37 @@ func (h *Hub) HandleEdgeEnvelope(camID, sessID string, env protocol.Envelope) {
 			return
 		}
 		liveCam := cs.edge.camera
-		var prev protocol.PrinterState
-		hasPrev := cs.printer != nil
-		if hasPrev {
-			prev = *cs.printer
-		}
 		psCopy := ps
 		cs.printer = &psCopy
 		cs.updatedAt = now
 
 		var events []PrintEvent
-		if hasPrev {
-			events = detectPrintEvents(liveCam, prev, ps)
-		} else if ps.GCodeState == "RUNNING" {
-			events = append(events, PrintEvent{Kind: PrintStarted, Camera: liveCam, State: ps})
+		if !ps.Connected {
+			cs.disconnectedSinceLastKnown = true
+		} else if strings.TrimSpace(ps.GCodeState) != "" {
+			if cs.lastKnownPrinter != nil {
+				prev := *cs.lastKnownPrinter
+				if cs.disconnectedSinceLastKnown {
+					prev.Connected = false
+				}
+				events = detectPrintEvents(liveCam, prev, ps)
+				if cs.disconnectedSinceLastKnown &&
+					(prev.GCodeState == "RUNNING" || prev.GCodeState == "PAUSE") &&
+					ps.GCodeState == "RUNNING" &&
+					ps.SubtaskName != "" &&
+					prev.SubtaskName != "" &&
+					ps.SubtaskName != prev.SubtaskName &&
+					ps.LayerNum <= 1 {
+					events = append([]PrintEvent{{Kind: PrintStarted, Camera: liveCam, State: ps, Prev: prev}}, events...)
+				}
+			} else if ps.GCodeState == "RUNNING" {
+				if !cs.disconnectedSinceLastKnown || ps.LayerNum <= 1 {
+					events = append(events, PrintEvent{Kind: PrintStarted, Camera: liveCam, State: ps})
+				}
+			}
+			lastCopy := ps
+			cs.lastKnownPrinter = &lastCopy
+			cs.disconnectedSinceLastKnown = false
 		}
 
 		if h.hooks.OnPrintEvent != nil {
@@ -329,6 +380,11 @@ func (h *Hub) HandleEdgeEnvelope(camID, sessID string, env protocol.Envelope) {
 	case protocol.TypeFrameResult:
 		var res protocol.FrameResultPayload
 		if err := env.DecodePayload(&res); err != nil {
+			h.logger.Warn("edge reported malformed frame_result payload", "camera", cam.Slug, "request_id", env.RequestID, "error", err)
+			return
+		}
+		if err := res.Validate(); err != nil {
+			h.logger.Warn("edge reported invalid frame_result payload", "camera", cam.Slug, "request_id", env.RequestID, "error", err)
 			return
 		}
 		h.mu.RLock()
@@ -357,6 +413,29 @@ func (h *Hub) HandleEdgeEnvelope(camID, sessID string, env protocol.Envelope) {
 			"message", ep.Message,
 			"request_id", env.RequestID,
 		)
+		if env.RequestID != "" {
+			transitioned := false
+			h.mu.Lock()
+			if cs, ok := h.cameras[camID]; ok &&
+				cs.edge != nil &&
+				cs.edge.id == sessID &&
+				cs.status == protocol.StreamStatusStarting &&
+				env.RequestID == cs.startRequestID {
+				cs.status = protocol.StreamStatusError
+				cs.statusDetail = ep.Message
+				cs.awaitingStartAck = false
+				cs.startRequestID = ""
+				cs.updatedAt = now
+				if h.isStreamDemandedLocked(cs) {
+					h.scheduleRetryLocked(cs)
+				}
+				transitioned = true
+			}
+			h.mu.Unlock()
+			if transitioned {
+				h.broadcastStatus(camID)
+			}
+		}
 	}
 }
 
