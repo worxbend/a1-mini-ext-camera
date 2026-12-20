@@ -112,11 +112,15 @@ func New(version string, cfg config.Config, cam CameraController, logger *slog.L
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	var transport http.RoundTripper
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = dt.Clone()
+	}
 	a := &Agent{
 		version:            version,
 		cfg:                cfg,
 		cam:                cam,
-		httpClient:         &http.Client{Timeout: 15 * time.Second},
+		httpClient:         &http.Client{Timeout: 15 * time.Second, Transport: transport},
 		collectMetric:      telemetry.CollectLinuxContext,
 		logger:             logger,
 		pingInterval:       defaultPingInterval,

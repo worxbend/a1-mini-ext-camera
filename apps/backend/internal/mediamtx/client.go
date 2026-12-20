@@ -24,11 +24,16 @@ type Client struct {
 
 // NewClient constructs a MediaMTX internal Control API client.
 func NewClient(baseURL, internalToken string) *Client {
+	var transport http.RoundTripper
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = dt.Clone()
+	}
 	return &Client{
 		baseURL:       strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		internalToken: internalToken,
 		httpClient: &http.Client{
-			Timeout: 8 * time.Second,
+			Timeout:   8 * time.Second,
+			Transport: transport,
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 				return errors.New("mediamtx api redirects are not allowed")
 			},
