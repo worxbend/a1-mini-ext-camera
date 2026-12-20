@@ -2,6 +2,11 @@
 
 Self-hosted external camera streaming, telemetry, and timelapse platform for a **Bambu Lab A1 mini** running a **Raspberry Pi Zero 2 W** inside the passively cooled [A1Mini-PiZero-Cam](https://github.com/w0rxbend/FreeCAD-Projects/tree/main/A1Mini-PiZero-Cam) enclosure, backed by **MediaMTX + Go + SolidJS v2 + Oracle Object Storage** on a public **OCI ARM64 VM**.
 
+## Complete Beginner-to-Live-Stream Book
+
+New here? Read the full step-by-step **Raspberry Pi / *For Dummies*–style handbook**:
+👉 **[Building Your Bambu Lab A1 Mini Pi Zero 2 W Camera (`docs/book/`)](docs/book/README.md)** — covers 3D printing & hardware assembly, flashing 64-bit Raspberry Pi OS Lite, setting up free Oracle Cloud ARM64 + Object Storage, deploying the server, installing `a1cam-edge`, connecting Bambu A1 mini read-only MQTT, timelapses, alerts, and troubleshooting.
+
 ## Architecture at a Glance
 
 - **Edge (`apps/edge`)**: Static `linux/arm64` Go daemon on Raspberry Pi Zero 2 W (`systemd` + watchdog). Keeps an outbound WSS control/telemetry channel to OCI, pushes encrypted **SRT** H.264 video (`rpicam-vid | ffmpeg`) on demand (or 24/7), grabs idle timelapse frames (`rpicam-still`), and subscribes strictly read-only to local **Bambu Lab A1 mini LAN MQTT**.
