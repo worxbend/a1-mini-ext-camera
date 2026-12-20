@@ -36,7 +36,7 @@ func (h *Hub) enqueueHookLocked(cs *cameraState, fn func()) {
 func (h *Hub) RegisterEdge(cam store.Camera, sender EdgeSender) string {
 	sessID := uuid.NewString()
 	var oldSender EdgeSender
-	var shouldStart bool
+	var attempt *startAttempt
 
 	h.mu.Lock()
 	if h.closed {
@@ -50,8 +50,8 @@ func (h *Hub) RegisterEdge(cam store.Camera, sender EdgeSender) string {
 	if cs.edge != nil {
 		oldSender = cs.edge.sender
 	}
-	stopTimer(&cs.offlineTimer)
-	stopTimer(&cs.retryTimer)
+	cancelTimer(&cs.offlineTimer, &cs.offlineGen)
+	cancelTimer(&cs.retryTimer, &cs.retryGen)
 	cs.retryAttempt = 0
 	cs.edge = &edgeSession{id: sessID, camera: cam, sender: sender}
 	cs.status = protocol.StreamStatusIdle
@@ -66,16 +66,19 @@ func (h *Hub) RegisterEdge(cam store.Camera, sender EdgeSender) string {
 			h.enqueueHookLocked(cs, func() { cb(camCopy, true) })
 		}
 	}
-	shouldStart = h.isStreamDemandedLocked(cs)
+	if h.isStreamDemandedLocked(cs) {
+		attempt = h.prepareStartLocked(cs, &cam, false, true)
+	}
 	h.mu.Unlock()
 
 	if oldSender != nil {
 		_ = oldSender.Close()
 	}
 
-	h.broadcastStatus(cam.ID)
-	if shouldStart {
-		_ = h.StartStream(cam)
+	if attempt != nil {
+		_ = h.executeStart(attempt)
+	} else {
+		h.broadcastStatus(cam.ID)
 	}
 	return sessID
 }
@@ -100,14 +103,16 @@ func (h *Hub) detachEdgeLocked(liveCam store.Camera, cs *cameraState) {
 	cs.status = protocol.StreamStatusIdle
 	cs.recording = false
 	cs.updatedAt = time.Now().UTC()
-	stopTimer(&cs.idleTimer)
-	stopTimer(&cs.retryTimer)
+	cancelTimer(&cs.idleTimer, &cs.idleGen)
+	cancelTimer(&cs.retryTimer, &cs.retryGen)
 	cs.retryAttempt = 0
-	stopTimer(&cs.offlineTimer)
+	cancelTimer(&cs.offlineTimer, &cs.offlineGen)
 
 	if h.closed {
 		return
 	}
+	gen := cs.offlineGen
+	camID := liveCam.ID
 	offlineGrace := h.offlineGrace
 	cs.offlineTimer = time.AfterFunc(offlineGrace, func() {
 		h.mu.Lock()
@@ -115,8 +120,13 @@ func (h *Hub) detachEdgeLocked(liveCam store.Camera, cs *cameraState) {
 			h.mu.Unlock()
 			return
 		}
-		st, exists := h.cameras[liveCam.ID]
-		if !exists || st.edge != nil || !st.wasOnline {
+		st, exists := h.cameras[camID]
+		if !exists || st != cs || st.offlineGen != gen {
+			h.mu.Unlock()
+			return
+		}
+		st.offlineTimer = nil
+		if st.edge != nil || !st.wasOnline {
 			h.mu.Unlock()
 			return
 		}
@@ -160,9 +170,9 @@ func (h *Hub) RemoveCamera(camID string) {
 		h.mu.Unlock()
 		return
 	}
-	stopTimer(&cs.idleTimer)
-	stopTimer(&cs.offlineTimer)
-	stopTimer(&cs.retryTimer)
+	cancelTimer(&cs.idleTimer, &cs.idleGen)
+	cancelTimer(&cs.offlineTimer, &cs.offlineGen)
+	cancelTimer(&cs.retryTimer, &cs.retryGen)
 	if cs.edge != nil {
 		sender = cs.edge.sender
 		cs.edge = nil
@@ -214,6 +224,7 @@ func (h *Hub) HandleEdgeEnvelope(camID, sessID string, env protocol.Envelope) {
 		if err := env.DecodePayload(&st); err != nil {
 			return
 		}
+		var refreshAttempt *startAttempt
 		h.mu.Lock()
 		cs, ok := h.cameras[camID]
 		if !ok || cs.edge == nil || cs.edge.id != sessID {
@@ -225,14 +236,22 @@ func (h *Hub) HandleEdgeEnvelope(camID, sessID string, env protocol.Envelope) {
 		cs.updatedAt = now
 		switch st.Status {
 		case protocol.StreamStatusLive:
-			stopTimer(&cs.retryTimer)
+			cancelTimer(&cs.retryTimer, &cs.retryGen)
 			cs.retryAttempt = 0
+		case protocol.StreamStatusIdle:
+			if st.Detail == "token_refresh" && h.isStreamDemandedLocked(cs) {
+				refreshAttempt = h.prepareStartLocked(cs, nil, true, true)
+			}
 		case protocol.StreamStatusError:
 			if h.isStreamDemandedLocked(cs) {
 				h.scheduleRetryLocked(cs)
 			}
 		}
 		h.mu.Unlock()
+		if refreshAttempt != nil {
+			_ = h.executeStart(refreshAttempt)
+			return
+		}
 		h.broadcastStatus(camID)
 
 	case protocol.TypeTelemetry:
@@ -343,16 +362,19 @@ func (h *Hub) HandleEdgeEnvelope(camID, sessID string, env protocol.Envelope) {
 
 func detectPrintEvents(cam store.Camera, prev, curr protocol.PrinterState) []PrintEvent {
 	var out []PrintEvent
-	if prev.GCodeState != "RUNNING" && curr.GCodeState == "RUNNING" {
-		out = append(out, PrintEvent{Kind: PrintStarted, Camera: cam, State: curr, Prev: prev})
+	if prev.GCodeState != "RUNNING" && prev.GCodeState != "PAUSE" && curr.GCodeState == "RUNNING" {
+		reconnectResume := !prev.Connected && ((prev.SubtaskName != "" && curr.SubtaskName == prev.SubtaskName) || curr.LayerNum > 1)
+		if !reconnectResume {
+			out = append(out, PrintEvent{Kind: PrintStarted, Camera: cam, State: curr, Prev: prev})
+		}
 	}
 	if curr.GCodeState == "RUNNING" && curr.LayerNum > prev.LayerNum && curr.LayerNum > 0 {
 		out = append(out, PrintEvent{Kind: LayerAdvanced, Camera: cam, State: curr, Prev: prev})
 	}
-	if prev.GCodeState == "RUNNING" && curr.GCodeState == "FINISH" {
+	if (prev.GCodeState == "RUNNING" || prev.GCodeState == "PAUSE") && curr.GCodeState == "FINISH" {
 		out = append(out, PrintEvent{Kind: PrintFinished, Camera: cam, State: curr, Prev: prev})
 	}
-	if prev.GCodeState == "RUNNING" && curr.GCodeState == "FAILED" {
+	if (prev.GCodeState == "RUNNING" || prev.GCodeState == "PAUSE" || prev.GCodeState == "PREPARE") && curr.GCodeState == "FAILED" {
 		out = append(out, PrintEvent{Kind: PrintFailed, Camera: cam, State: curr, Prev: prev})
 	}
 	return out

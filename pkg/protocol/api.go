@@ -8,6 +8,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // FrameResultStatus identifies the outcome of an edge capture_frame request.
@@ -82,6 +83,35 @@ func (k AlertRuleKey) Validate() error {
 	}
 }
 
+// SupportsThreshold reports whether k accepts a numeric threshold_value.
+func (k AlertRuleKey) SupportsThreshold() bool {
+	return k == AlertRuleQuotaWarn || k == AlertRulePiOverheat
+}
+
+// ValidateThreshold validates a threshold_value for rule key k.
+func (k AlertRuleKey) ValidateThreshold(v float64) error {
+	if err := k.Validate(); err != nil {
+		return err
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return fmt.Errorf("invalid threshold_value %v (must be finite)", v)
+	}
+	switch k {
+	case AlertRuleQuotaWarn:
+		if v < 1 || v > 100 {
+			return fmt.Errorf("invalid threshold_value %v for %s (must be 1..100)", v, k)
+		}
+		return nil
+	case AlertRulePiOverheat:
+		if v < 40 || v > 100 {
+			return fmt.Errorf("invalid threshold_value %v for %s (must be 40..100)", v, k)
+		}
+		return nil
+	default:
+		return fmt.Errorf("alert rule %q does not support threshold_value", k)
+	}
+}
+
 // AlertChannelConfigSummary exposes non-secret metadata for an alert channel without leaking credentials.
 type AlertChannelConfigSummary struct {
 	ChatID        string `json:"chat_id,omitempty"`
@@ -119,7 +149,7 @@ func (r CreateAlertChannelRequest) Validate() error {
 	if name == "" {
 		return errors.New("channel name is required")
 	}
-	if len(name) > 100 {
+	if utf8.RuneCountInString(name) > 100 {
 		return errors.New("channel name must be at most 100 characters")
 	}
 	if !isJSONObject(r.Config) {
@@ -142,11 +172,12 @@ func (r UpdateAlertChannelRequest) Validate() error {
 		if name == "" {
 			return errors.New("channel name must not be empty")
 		}
-		if len(name) > 100 {
+		if utf8.RuneCountInString(name) > 100 {
 			return errors.New("channel name must be at most 100 characters")
 		}
 	}
-	if len(bytes.TrimSpace(r.Config)) > 0 && !isJSONObject(r.Config) {
+	trimmed := bytes.TrimSpace(r.Config)
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !isJSONObject(trimmed) {
 		return errors.New("channel config must be a JSON object")
 	}
 	return nil
@@ -184,6 +215,24 @@ func (r UpdateAlertRuleRequest) Validate() error {
 	return nil
 }
 
+// ValidateForRule checks alert rule update bounds against the specific AlertRuleKey semantics.
+func (r UpdateAlertRuleRequest) ValidateForRule(key AlertRuleKey) error {
+	if err := key.Validate(); err != nil {
+		return err
+	}
+	if r.CooldownSec != nil {
+		if *r.CooldownSec < 0 || *r.CooldownSec > 7*24*3600 {
+			return fmt.Errorf("invalid cooldown_sec %d (must be 0..604800)", *r.CooldownSec)
+		}
+	}
+	if r.ThresholdValue != nil {
+		if err := key.ValidateThreshold(*r.ThresholdValue); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // TimelapseStatus reports the current timelapse job state for a camera.
 type TimelapseStatus struct {
 	CameraID      string     `json:"camera_id"`
@@ -191,6 +240,7 @@ type TimelapseStatus struct {
 	JobID         string     `json:"job_id,omitempty"`
 	SubtaskName   string     `json:"subtask_name,omitempty"`
 	TriggerMode   string     `json:"trigger_mode,omitempty"`
+	IntervalSec   int        `json:"interval_sec,omitempty"`
 	FrameCount    int        `json:"frame_count"`
 	LastLayer     int        `json:"last_layer"`
 	OutputFPS     int        `json:"output_fps,omitempty"`
@@ -209,13 +259,13 @@ type StartTimelapseRequest struct {
 
 // Validate checks optional overrides for a manual timelapse start request.
 func (r StartTimelapseRequest) Validate() error {
-	if len(strings.TrimSpace(r.Title)) > 120 {
+	if utf8.RuneCountInString(strings.TrimSpace(r.Title)) > 120 {
 		return errors.New("title must be at most 120 characters")
 	}
-	switch r.TriggerMode {
-	case "", "layer", "interval", "both":
-	default:
-		return fmt.Errorf("invalid trigger_mode %q", r.TriggerMode)
+	if r.TriggerMode != "" {
+		if err := TimelapseTriggerMode(r.TriggerMode).Validate(); err != nil {
+			return err
+		}
 	}
 	if r.IntervalSec != 0 && (r.IntervalSec < 5 || r.IntervalSec > 3600) {
 		return fmt.Errorf("invalid interval_sec %d (must be 5..3600)", r.IntervalSec)
@@ -245,7 +295,7 @@ func (r ChangePasswordRequest) Validate() error {
 	if len(r.CurrentPassword) > 1024 {
 		return errors.New("current_password exceeds maximum length")
 	}
-	if len(r.NewPassword) < 8 {
+	if utf8.RuneCountInString(r.NewPassword) < 8 {
 		return errors.New("new_password must be at least 8 characters")
 	}
 	if len(r.NewPassword) > 1024 {
@@ -262,11 +312,12 @@ type MediaMeta struct {
 }
 
 // Validate checks MediaMeta field bounds.
+// Per hardware/display rotation separation, 180° is applied by the ISP and is not a valid display rotation.
 func (m MediaMeta) Validate() error {
 	switch m.DisplayRotationDeg {
-	case 0, 90, 180, 270:
+	case 0, 90, 270:
 	default:
-		return fmt.Errorf("invalid display_rotation_deg %d", m.DisplayRotationDeg)
+		return fmt.Errorf("invalid display_rotation_deg %d (must be 0, 90, or 270)", m.DisplayRotationDeg)
 	}
 	if m.Frames < 0 {
 		return fmt.Errorf("invalid frames %d", m.Frames)

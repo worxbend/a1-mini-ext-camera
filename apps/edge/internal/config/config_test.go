@@ -1,6 +1,7 @@
 package config
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -65,5 +66,29 @@ func TestValidateRejectsMissingPrinterCredentials(t *testing.T) {
 	cfg.Printer.TLSSHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("expected valid printer.tls_sha256, got %v", err)
+	}
+}
+
+func TestValidateRejectsWarnTempCAtOrBelowHysteresis(t *testing.T) {
+	t.Parallel()
+
+	for _, warn := range []float64{-5.0, 0.0, 1.5, 2.0, math.NaN(), math.Inf(1)} {
+		cfg := Default()
+		cfg.Backend.URL = "https://cam.example.com"
+		cfg.Backend.Token = "a1cam_token"
+		cfg.Thermal.WarnTempC = warn
+		cfg.Thermal.StepDownTempC = 82.0
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected Validate() to reject warn_temp_c=%v", warn)
+		}
+	}
+
+	cfg := Default()
+	cfg.Backend.URL = "https://cam.example.com"
+	cfg.Backend.Token = "a1cam_token"
+	cfg.Thermal.WarnTempC = 2.1
+	cfg.Thermal.StepDownTempC = 5.0
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected warn_temp_c=2.1 (> 2.0) to be accepted, got %v", err)
 	}
 }

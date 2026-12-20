@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"strings"
@@ -119,8 +120,9 @@ func (c Config) Validate() error {
 	if err := c.Camera.Controls.Validate(); err != nil {
 		return fmt.Errorf("camera.controls: %w", err)
 	}
-	if c.Thermal.WarnTempC <= 0 || c.Thermal.StepDownTempC <= c.Thermal.WarnTempC {
-		return fmt.Errorf("thermal thresholds invalid (warn=%.1f, step_down=%.1f)", c.Thermal.WarnTempC, c.Thermal.StepDownTempC)
+	if !(c.Thermal.WarnTempC > 2.0) || math.IsInf(c.Thermal.WarnTempC, 0) ||
+		!(c.Thermal.StepDownTempC > c.Thermal.WarnTempC) || math.IsInf(c.Thermal.StepDownTempC, 0) {
+		return fmt.Errorf("thermal thresholds invalid (warn=%.1f must be > 2.0, step_down=%.1f must be > warn)", c.Thermal.WarnTempC, c.Thermal.StepDownTempC)
 	}
 	if c.Telemetry.IntervalSec < 1 {
 		return fmt.Errorf("telemetry.interval_sec must be >= 1, got %d", c.Telemetry.IntervalSec)

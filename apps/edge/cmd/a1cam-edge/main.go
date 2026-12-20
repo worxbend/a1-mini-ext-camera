@@ -95,6 +95,7 @@ func main() {
 
 	if cfg.Printer.Enabled {
 		printerClient := bambu.NewClient(cfg.Printer, logger, edgeAgent.SendPrinterState)
+		edgeAgent.SetPrinterSnapshot(printerClient.Snapshot)
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
@@ -117,6 +118,10 @@ func main() {
 				case <-ctx.Done():
 					return
 				case <-wdTicker.C:
+					if err := edgeAgent.CheckLiveness(); err != nil {
+						logger.Warn("withholding systemd WATCHDOG ping: daemon liveness check failed", "error", err)
+						continue
+					}
 					if err := systemd.Watchdog(); err != nil {
 						logger.Warn("systemd WATCHDOG ping failed", "error", err)
 					}

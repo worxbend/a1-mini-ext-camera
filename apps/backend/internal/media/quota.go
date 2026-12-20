@@ -38,17 +38,18 @@ func (m *Manager) triggerAsyncQuota() {
 	}
 	go func() {
 		defer m.wg.Done()
-		m.EnforceQuota(context.Background())
+		m.EnforceQuota(m.workCtx)
 	}()
 }
 
 // EnforceQuota prunes oldest non-pinned media items until TotalMediaBytes <= QuotaBytes.
 func (m *Manager) EnforceQuota(ctx context.Context) {
-	m.quotaMu.Lock()
-	defer m.quotaMu.Unlock()
+	var quotaAlertMsg string
 
+	m.quotaMu.Lock()
 	total, err := m.store.TotalMediaBytes(ctx)
 	if err != nil {
+		m.quotaMu.Unlock()
 		return
 	}
 
@@ -63,10 +64,8 @@ func (m *Manager) EnforceQuota(ctx context.Context) {
 		}
 		usedPct := (float64(total) / float64(m.quotaBytes)) * 100.0
 		if enabled && usedPct >= thresholdPct {
-			_, _ = m.alerts.FireRule(ctx, "", protocol.AlertRuleQuotaWarn, "quota_warn",
-				fmt.Sprintf("Object Storage usage reached %.1f%% (%.2f GB of %.2f GB quota)",
-					usedPct, float64(total)/(1<<30), float64(m.quotaBytes)/(1<<30)),
-			)
+			quotaAlertMsg = fmt.Sprintf("Object Storage usage reached %.1f%% (%.2f GB of %.2f GB quota)",
+				usedPct, float64(total)/(1<<30), float64(m.quotaBytes)/(1<<30))
 		}
 	}
 
@@ -93,5 +92,10 @@ func (m *Manager) EnforceQuota(ctx context.Context) {
 		if !deletedAny {
 			break
 		}
+	}
+	m.quotaMu.Unlock()
+
+	if quotaAlertMsg != "" && m.alerts != nil {
+		_, _ = m.alerts.FireRuleAsync(ctx, "", protocol.AlertRuleQuotaWarn, "quota_warn", quotaAlertMsg)
 	}
 }

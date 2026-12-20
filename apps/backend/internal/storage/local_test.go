@@ -28,15 +28,20 @@ func TestBuildObjectAndBackupKeys(t *testing.T) {
 	if got := BuildBackupPrefix("prod/"); got != "prod/backups/sqlite/" {
 		t.Fatalf("BuildBackupPrefix = %q, want prod/backups/sqlite/", got)
 	}
-	if got := BuildCameraPrefix("prod", "a1-mini"); got != "prod/cameras/a1-mini/" {
-		t.Fatalf("BuildCameraPrefix = %q, want prod/cameras/a1-mini/", got)
+	if got, err := BuildCameraPrefix("prod", "a1-mini"); err != nil || got != "prod/cameras/a1-mini/" {
+		t.Fatalf("BuildCameraPrefix = %q err=%v, want prod/cameras/a1-mini/", got, err)
 	}
-	if got := BuildCameraPrefix("", "a1-mini"); got != "cameras/a1-mini/" {
-		t.Fatalf("BuildCameraPrefix(empty prefix) = %q, want cameras/a1-mini/", got)
+	if got, err := BuildCameraPrefix("", "a1-mini"); err != nil || got != "cameras/a1-mini/" {
+		t.Fatalf("BuildCameraPrefix(empty prefix) = %q err=%v, want cameras/a1-mini/", got, err)
 	}
 
-	if _, err := BuildObjectKey("", "../escape", MediaKindSnapshots, ts, "a.jpg"); err == nil {
-		t.Fatal("expected traversal camera slug to be rejected")
+	for _, badSlug := range []string{"", "   ", ".", "..", "../escape", "a/b", "/a1-mini", "a1-mini/", `a\b`, `..\escape`} {
+		if _, err := BuildObjectKey("", badSlug, MediaKindSnapshots, ts, "a.jpg"); err == nil {
+			t.Fatalf("expected BuildObjectKey to reject camera slug %q", badSlug)
+		}
+		if _, err := BuildCameraPrefix("prod", badSlug); err == nil {
+			t.Fatalf("expected BuildCameraPrefix to reject camera slug %q", badSlug)
+		}
 	}
 }
 
@@ -132,7 +137,11 @@ func TestLocalStorePutGetRangeListAndDirectoryRejection(t *testing.T) {
 	}
 
 	// List with prefix filtering and normalized slash keys
-	camObjs, err := store.List(ctx, BuildCameraPrefix("", "a1-mini"))
+	camPrefix, err := BuildCameraPrefix("", "a1-mini")
+	if err != nil {
+		t.Fatalf("BuildCameraPrefix failed: %v", err)
+	}
+	camObjs, err := store.List(ctx, camPrefix)
 	if err != nil {
 		t.Fatalf("List camera prefix failed: %v", err)
 	}

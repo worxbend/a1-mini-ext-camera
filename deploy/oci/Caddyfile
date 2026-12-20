@@ -1,18 +1,38 @@
+(redact_logs) {
+	format filter {
+		wrap json
+		fields {
+			request>uri query {
+				replace token REDACTED
+				replace jwt REDACTED
+			}
+			request>headers>Referer query {
+				replace token REDACTED
+				replace jwt REDACTED
+			}
+			resp_headers>Location query {
+				replace token REDACTED
+				replace jwt REDACTED
+			}
+			request>headers>Authorization delete
+			request>headers>Cookie delete
+			request>headers>X-Upload-Token delete
+			resp_headers>Set-Cookie delete
+		}
+	}
+}
+
+{
+	log default {
+		import redact_logs
+	}
+}
+
 {$A1CAM_DOMAIN} {
 	encode zstd gzip
 
 	log {
-		format filter {
-			wrap json
-			fields {
-				request>uri query {
-					replace token REDACTED
-				}
-				request>headers>Authorization delete
-				request>headers>Cookie delete
-				resp_headers>Set-Cookie delete
-			}
-		}
+		import redact_logs
 	}
 
 	header {

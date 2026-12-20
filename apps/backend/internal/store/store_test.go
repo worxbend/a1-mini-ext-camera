@@ -2,16 +2,19 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/worxbend/a1-mini-ext-camera/pkg/protocol"
 )
 
 func TestStoreCRUDAndBackupRestore(t *testing.T) {
@@ -604,5 +607,520 @@ func TestRestoreZstdOverDirtyWALAndRejectsCorruptFiles(t *testing.T) {
 	}
 	if _, err := restored.GetCameraBySlug(ctx, "dirty-cam"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected dirty-cam absent after restore, got %v", err)
+	}
+}
+
+func TestBackupRestoreSecurityPermissionsWALFlaggedAndLimit(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	// Include single quote in directory path to verify parameterized VACUUM INTO ? (no SQL interpolation).
+	dir := filepath.Join(t.TempDir(), "user's backup dir")
+	dbPath := filepath.Join(dir, "live.db")
+
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := st.CreateCamera(ctx, "Perm Cam", "perm-cam", "tok-perm"); err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+
+	backupPath := filepath.Join(dir, "out.db.zst")
+	if _, err := st.BackupZstd(ctx, backupPath); err != nil {
+		t.Fatalf("BackupZstd: %v", err)
+	}
+	_ = st.Close()
+
+	// Verify backup file permissions are 0600 and no .backup-raw-* temp dir leaked.
+	fi, err := os.Stat(backupPath)
+	if err != nil {
+		t.Fatalf("stat backup: %v", err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("backup file mode = %o, want 0600", perm)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".backup-raw-") {
+			t.Fatalf("leaked raw backup temp dir: %s", e.Name())
+		}
+	}
+
+	// Verify WAL-flagged SQLite file verifies cleanly under immutable=1 without creating -wal/-shm sidecars.
+	walDir := filepath.Join(t.TempDir(), "wal-check")
+	if err := os.MkdirAll(walDir, 0o750); err != nil {
+		t.Fatalf("mkdir walDir: %v", err)
+	}
+	walCopy := filepath.Join(walDir, "wal-flagged.sqlite")
+	rawBytes, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatalf("read live.db: %v", err)
+	}
+	if len(rawBytes) < 100 {
+		t.Fatalf("unexpectedly small db file: %d bytes", len(rawBytes))
+	}
+	// Explicitly set SQLite header WAL format bytes (offsets 18 and 19 = 2).
+	rawBytes[18] = 2
+	rawBytes[19] = 2
+	if err := os.WriteFile(walCopy, rawBytes, 0o600); err != nil {
+		t.Fatalf("write walCopy: %v", err)
+	}
+	if err := verifySQLiteFile(walCopy); err != nil {
+		t.Fatalf("verifySQLiteFile on WAL-flagged snapshot failed: %v", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(walCopy + suffix); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("verifySQLiteFile unexpectedly created sidecar %s", suffix)
+		}
+	}
+
+	// Valid SQLite DB missing schema_migrations must be rejected.
+	noSchemaPath := filepath.Join(t.TempDir(), "no-schema.sqlite")
+	noSchemaDB, err := sql.Open("sqlite", noSchemaPath)
+	if err != nil {
+		t.Fatalf("sql.Open noSchema: %v", err)
+	}
+	if _, err := noSchemaDB.Exec(`CREATE TABLE unrelated (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create unrelated table: %v", err)
+	}
+	_ = noSchemaDB.Close()
+	if err := verifySQLiteFile(noSchemaPath); err == nil {
+		t.Fatal("expected verifySQLiteFile to reject DB missing schema_migrations")
+	}
+
+	// Oversized decompression rejected before touching live DB or WAL.
+	targetDir := t.TempDir()
+	targetDB := filepath.Join(targetDir, "target.db")
+	_ = os.WriteFile(targetDB, []byte("live-db-bytes"), 0o600)
+	_ = os.WriteFile(targetDB+"-wal", []byte("live-wal-bytes"), 0o600)
+	if err := restoreZstdWithLimit(backupPath, targetDB, 1024); err == nil {
+		t.Fatal("expected oversized decompression to be rejected")
+	}
+	if got, _ := os.ReadFile(targetDB + "-wal"); string(got) != "live-wal-bytes" {
+		t.Fatalf("oversized restore damaged live WAL: %q", string(got))
+	}
+
+	// When os.Rename fails (target path is an existing directory), live sibling WAL sidecars must NOT be deleted.
+	failDir := t.TempDir()
+	blockedTarget := filepath.Join(failDir, "blocked.db")
+	if err := os.Mkdir(blockedTarget, 0o750); err != nil {
+		t.Fatalf("mkdir blockedTarget: %v", err)
+	}
+	_ = os.WriteFile(blockedTarget+"-wal", []byte("uncheckpointed-wal"), 0o600)
+	_ = os.WriteFile(blockedTarget+"-shm", []byte("uncheckpointed-shm"), 0o600)
+	if err := RestoreZstd(backupPath, blockedTarget); err == nil {
+		t.Fatal("expected RestoreZstd to fail when target is a directory")
+	}
+	if got, err := os.ReadFile(blockedTarget + "-wal"); err != nil || string(got) != "uncheckpointed-wal" {
+		t.Fatalf("failed rename destroyed live WAL: err=%v got=%q", err, string(got))
+	}
+	if got, err := os.ReadFile(blockedTarget + "-shm"); err != nil || string(got) != "uncheckpointed-shm" {
+		t.Fatalf("failed rename destroyed live SHM: err=%v got=%q", err, string(got))
+	}
+}
+
+func TestStoreConcurrentRotateUserPassword(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "rotate-pw.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if _, err := st.EnsureBootstrapUser(ctx, "admin", "initial-hash"); err != nil {
+		t.Fatalf("EnsureBootstrapUser: %v", err)
+	}
+	u, err := st.GetUserByUsername(ctx, "admin")
+	if err != nil {
+		t.Fatalf("GetUserByUsername: %v", err)
+	}
+	exp := time.Now().UTC().Add(time.Hour)
+	if err := st.CreateSession(ctx, "old-sess-1", u.ID, exp); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err := st.CreateSession(ctx, "old-sess-2", u.ID, exp); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// Missing user -> ErrNotFound
+	if err := st.RotateUserPassword(ctx, "no-such-user", "initial-hash", "h-new", "s-new", exp); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing user, got %v", err)
+	}
+	// Wrong expected previous hash -> ErrConflict
+	if err := st.RotateUserPassword(ctx, u.ID, "wrong-prev", "h-new", "s-new", exp); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict for stale prev hash, got %v", err)
+	}
+
+	// Race 8 goroutines attempting to rotate from "initial-hash" simultaneously.
+	const workers = 8
+	var wg sync.WaitGroup
+	var succeeded atomic.Int32
+	var conflicts atomic.Int32
+	var winnerIdx atomic.Int32
+	winnerIdx.Store(-1)
+	errCh := make(chan error, workers)
+
+	startCh := make(chan struct{})
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startCh
+			err := st.RotateUserPassword(
+				ctx,
+				u.ID,
+				"initial-hash",
+				fmt.Sprintf("new-hash-%d", idx),
+				fmt.Sprintf("new-sess-%d", idx),
+				exp,
+			)
+			if err == nil {
+				succeeded.Add(1)
+				winnerIdx.Store(int32(idx))
+				return
+			}
+			if errors.Is(err, ErrConflict) {
+				conflicts.Add(1)
+				return
+			}
+			errCh <- fmt.Errorf("worker %d unexpected err: %w", idx, err)
+		}(i)
+	}
+	close(startCh)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	if succeeded.Load() != 1 || conflicts.Load() != workers-1 {
+		t.Fatalf("expected 1 success and %d conflicts, got success=%d conflicts=%d", workers-1, succeeded.Load(), conflicts.Load())
+	}
+
+	w := int(winnerIdx.Load())
+	updatedUser, err := st.GetUserByID(ctx, u.ID)
+	if err != nil || updatedUser.PasswordHash != fmt.Sprintf("new-hash-%d", w) {
+		t.Fatalf("user password hash mismatch: got %+v err=%v, want new-hash-%d", updatedUser, err, w)
+	}
+
+	// Old sessions must be revoked; only winner's session must exist (no self-lockout, no orphaned sessions).
+	for _, oldTok := range []string{"old-sess-1", "old-sess-2"} {
+		if _, err := st.GetSessionUser(ctx, oldTok); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected %s revoked, got %v", oldTok, err)
+		}
+	}
+	if _, err := st.GetSessionUser(ctx, fmt.Sprintf("new-sess-%d", w)); err != nil {
+		t.Fatalf("expected winner session active, got %v", err)
+	}
+	var sessCount int
+	if err := st.reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE user_id = ?`, u.ID).Scan(&sessCount); err != nil || sessCount != 1 {
+		t.Fatalf("expected exactly 1 session remaining, got %d (err=%v)", sessCount, err)
+	}
+}
+
+func TestStoreDeleteCameraCascadesAndReturningMediaKeys(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "cascade.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// 1. DeleteCamera FK cascades: media_items deleted, alert_events.camera_id set NULL, TotalMediaBytes updated.
+	cam1, err := st.CreateCamera(ctx, "Cam One", "cam-one", "tok-1")
+	if err != nil {
+		t.Fatalf("CreateCamera cam1: %v", err)
+	}
+	cam2, err := st.CreateCamera(ctx, "Cam Two", "cam-two", "tok-2")
+	if err != nil {
+		t.Fatalf("CreateCamera cam2: %v", err)
+	}
+	if _, err := st.CreateMediaItem(ctx, MediaItem{
+		CameraID: cam1.ID, Kind: "snapshot", Title: "c1-a", ObjectKey: "k-c1-a", ThumbKey: "t-c1-a", ContentType: "image/jpeg", SizeBytes: 400,
+	}); err != nil {
+		t.Fatalf("CreateMediaItem c1-a: %v", err)
+	}
+	if _, err := st.CreateMediaItem(ctx, MediaItem{
+		CameraID: cam2.ID, Kind: "recording", Title: "c2-a", ObjectKey: "k-c2-a", ThumbKey: "t-c2-a", ContentType: "video/mp4", SizeBytes: 600,
+	}); err != nil {
+		t.Fatalf("CreateMediaItem c2-a: %v", err)
+	}
+	ev1, err := st.RecordAlertEvent(ctx, AlertEvent{
+		CameraID: cam1.ID, RuleKey: "camera_offline", DedupeKey: "off:cam1", Message: "offline",
+	})
+	if err != nil {
+		t.Fatalf("RecordAlertEvent: %v", err)
+	}
+
+	if err := st.DeleteCamera(ctx, cam1.ID); err != nil {
+		t.Fatalf("DeleteCamera cam1: %v", err)
+	}
+	total, err := st.TotalMediaBytes(ctx)
+	if err != nil || total != 600 {
+		t.Fatalf("TotalMediaBytes after DeleteCamera = %d (err=%v), want 600", total, err)
+	}
+	events, err := st.ListAlertEvents(ctx, 10)
+	if err != nil || len(events) != 1 || events[0].ID != ev1.ID || events[0].CameraID != "" {
+		t.Fatalf("expected alert_event camera_id set NULL on camera delete, got %+v err=%v", events, err)
+	}
+
+	// 2. DeleteCameraReturningMediaKeys atomically returns keys and deletes camera + media.
+	if _, err := st.CreateMediaItem(ctx, MediaItem{
+		CameraID: cam2.ID, Kind: "timelapse", Title: "c2-b", ObjectKey: "k-c2-b", ThumbKey: "t-c2-b", ContentType: "video/mp4", SizeBytes: 900,
+	}); err != nil {
+		t.Fatalf("CreateMediaItem c2-b: %v", err)
+	}
+
+	keys, err := st.DeleteCameraReturningMediaKeys(ctx, cam2.ID)
+	if err != nil {
+		t.Fatalf("DeleteCameraReturningMediaKeys: %v", err)
+	}
+	if len(keys) != 2 || keys[0].ObjectKey != "k-c2-a" || keys[0].ThumbKey != "t-c2-a" || keys[1].ObjectKey != "k-c2-b" || keys[1].ThumbKey != "t-c2-b" {
+		t.Fatalf("unexpected returned media keys: %+v", keys)
+	}
+	if _, err := st.GetCamera(ctx, cam2.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected cam2 deleted, got %v", err)
+	}
+	if total, err := st.TotalMediaBytes(ctx); err != nil || total != 0 {
+		t.Fatalf("TotalMediaBytes after DeleteCameraReturningMediaKeys = %d (err=%v), want 0", total, err)
+	}
+	if _, err := st.DeleteCameraReturningMediaKeys(ctx, "nonexistent"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing camera, got %v", err)
+	}
+}
+
+func TestStoreMigration003NormalizeTimestamps(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-ts.db")
+
+	// Manually create a pre-003 database with migrations 001 + 002 applied and variable-width timestamps.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	for _, mig := range []string{"001_init.sql", "002_indexes_and_alert_rules.sql"} {
+		sqlBytes, err := migrationsFS.ReadFile("migrations/" + mig)
+		if err != nil {
+			t.Fatalf("read %s: %v", mig, err)
+		}
+		if _, err := rawDB.ExecContext(ctx, string(sqlBytes)); err != nil {
+			t.Fatalf("apply %s: %v", mig, err)
+		}
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL);
+		INSERT INTO schema_migrations(version, applied_at) VALUES
+			('001_init.sql', '2026-12-01T00:00:00Z'),
+			('002_indexes_and_alert_rules.sql', '2026-12-01T00:00:01.25Z');
+		INSERT INTO users(id, username, password_hash, created_at) VALUES
+			('u1', 'admin', 'h1', '2026-12-20T01:02:03Z');
+		INSERT INTO sessions(token_hash, user_id, expires_at, created_at) VALUES
+			('s1', 'u1', '2026-12-21T01:02:03.5Z', '2026-12-20T03:02:03+02:00');
+		INSERT INTO cameras(id, slug, name, token_hash, mode, profile_json, controls_json, timelapse_config_json, last_seen_at, created_at) VALUES
+			('c1', 'a1-mini', 'A1', 'th1', 'on_demand', '{}', '{}', '{}', '2026-12-20T01:02:03.123456Z', '2026-12-20T01:02:03Z');
+		INSERT INTO media_items(id, camera_id, kind, title, object_key, thumb_key, content_type, size_bytes, duration_sec, pinned, meta_json, created_at) VALUES
+			('m1', 'c1', 'snapshot', 'exact', 'k1', '', 'image/jpeg', 10, 0, 0, '{}', '2026-12-20T01:02:03Z'),
+			('m2', 'c1', 'snapshot', 'frac',  'k2', '', 'image/jpeg', 10, 0, 0, '{}', '2026-12-20T01:02:03.5Z');
+		INSERT INTO alert_channels(id, kind, name, config_json, enabled, created_at) VALUES
+			('ch1', 'webhook', 'Hook', '{}', 1, '2026-12-20T01:02:03.75Z');
+		INSERT INTO alert_events(id, camera_id, rule_key, dedupe_key, message, created_at) VALUES
+			('ev1', 'c1', 'pi_overheat', 'd1', 'hot', '2026-12-20T01:02:03Z');
+		UPDATE alert_rules SET updated_at = '2026-12-20T01:02:03Z' WHERE rule_key = 'pi_overheat';
+	`); err != nil {
+		t.Fatalf("seed legacy rows: %v", err)
+	}
+	_ = rawDB.Close()
+
+	// Re-open with Open(): migration 003 should normalize every timestamp to 30-char fixed-width UTC.
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open legacy db: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	checks := []struct {
+		query string
+		want  string
+	}{
+		{`SELECT applied_at FROM schema_migrations WHERE version = '001_init.sql'`, "2026-12-01T00:00:00.000000000Z"},
+		{`SELECT applied_at FROM schema_migrations WHERE version = '002_indexes_and_alert_rules.sql'`, "2026-12-01T00:00:01.250000000Z"},
+		{`SELECT created_at FROM users WHERE id = 'u1'`, "2026-12-20T01:02:03.000000000Z"},
+		{`SELECT expires_at FROM sessions WHERE token_hash = 's1'`, "2026-12-21T01:02:03.500000000Z"},
+		{`SELECT created_at FROM sessions WHERE token_hash = 's1'`, "2026-12-20T01:02:03.000000000Z"},
+		{`SELECT last_seen_at FROM cameras WHERE id = 'c1'`, "2026-12-20T01:02:03.123456000Z"},
+		{`SELECT created_at FROM cameras WHERE id = 'c1'`, "2026-12-20T01:02:03.000000000Z"},
+		{`SELECT created_at FROM media_items WHERE id = 'm1'`, "2026-12-20T01:02:03.000000000Z"},
+		{`SELECT created_at FROM media_items WHERE id = 'm2'`, "2026-12-20T01:02:03.500000000Z"},
+		{`SELECT created_at FROM alert_channels WHERE id = 'ch1'`, "2026-12-20T01:02:03.750000000Z"},
+		{`SELECT created_at FROM alert_events WHERE id = 'ev1'`, "2026-12-20T01:02:03.000000000Z"},
+		{`SELECT updated_at FROM alert_rules WHERE rule_key = 'pi_overheat'`, "2026-12-20T01:02:03.000000000Z"},
+	}
+	for _, tc := range checks {
+		var got string
+		if err := st.reader.QueryRowContext(ctx, tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s failed: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.query, got, tc.want)
+		}
+	}
+
+	// Verify monotonic ordering of normalized media_items: m1 (exact sec) must precede m2 (.5s).
+	oldest, err := st.ListUnpinnedOldest(ctx, 10)
+	if err != nil || len(oldest) != 2 || oldest[0].ID != "m1" || oldest[1].ID != "m2" {
+		t.Fatalf("expected m1 before m2 after normalization, got %+v err=%v", oldest, err)
+	}
+}
+
+func TestStoreCRUDFiltersPruneAndNormalizeSlug(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "crud-extra.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// NormalizeSlug cases
+	if got := NormalizeSlug("  Bambu A1 Mini (Bed #1)!  "); got != "bambu-a1-mini-bed-1" {
+		t.Fatalf("NormalizeSlug = %q, want bambu-a1-mini-bed-1", got)
+	}
+	if got := NormalizeSlug(strings.Repeat("a", 40)); len(got) != 32 {
+		t.Fatalf("NormalizeSlug long len = %d, want 32", len(got))
+	}
+
+	// CountUsers
+	n, err := st.CountUsers(ctx)
+	if err != nil || n != 0 {
+		t.Fatalf("CountUsers empty = %d err=%v", n, err)
+	}
+	_, _ = st.EnsureBootstrapUser(ctx, "admin", "h1")
+	n, err = st.CountUsers(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("CountUsers after bootstrap = %d err=%v", n, err)
+	}
+
+	// ListCameras, UpdateCamera, UpdateCameraTokenHash, TouchCameraLastSeen
+	cam1, err := st.CreateCamera(ctx, "Cam A", "cam-a", "hash-a")
+	if err != nil {
+		t.Fatalf("CreateCamera cam1: %v", err)
+	}
+	cam2, err := st.CreateCamera(ctx, "Cam B", "cam-b", "hash-b")
+	if err != nil {
+		t.Fatalf("CreateCamera cam2: %v", err)
+	}
+	cams, err := st.ListCameras(ctx)
+	if err != nil || len(cams) != 2 || cams[0].ID != cam1.ID || cams[1].ID != cam2.ID {
+		t.Fatalf("ListCameras = %+v err=%v", cams, err)
+	}
+
+	cam1.Name = "Cam A Updated"
+	cam1.Mode = protocol.StreamModeAlwaysOn
+	cam1.Controls.RotationDeg = 90
+	if err := st.UpdateCamera(ctx, cam1); err != nil {
+		t.Fatalf("UpdateCamera: %v", err)
+	}
+	if err := st.UpdateCamera(ctx, Camera{ID: "missing"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound updating missing camera, got %v", err)
+	}
+	if err := st.UpdateCameraTokenHash(ctx, cam1.ID, "hash-a-rotated"); err != nil {
+		t.Fatalf("UpdateCameraTokenHash: %v", err)
+	}
+	if err := st.UpdateCameraTokenHash(ctx, "missing", "h"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound updating missing token hash, got %v", err)
+	}
+	seenAt := time.Date(2026, time.December, 20, 2, 0, 0, 0, time.UTC)
+	if err := st.TouchCameraLastSeen(ctx, cam1.ID, seenAt); err != nil {
+		t.Fatalf("TouchCameraLastSeen: %v", err)
+	}
+	gotCam1, err := st.GetCameraByTokenHash(ctx, "hash-a-rotated")
+	if err != nil || gotCam1.Name != "Cam A Updated" || gotCam1.Mode != protocol.StreamModeAlwaysOn || gotCam1.LastSeenAt == nil || !gotCam1.LastSeenAt.Equal(seenAt) {
+		t.Fatalf("unexpected updated camera: %+v err=%v", gotCam1, err)
+	}
+
+	// GetMediaItem, DeleteMediaItem, ListMediaItems filters
+	m1, _ := st.CreateMediaItem(ctx, MediaItem{
+		CameraID: cam1.ID, Kind: "snapshot", Title: "s1", ObjectKey: "o1", ContentType: "image/jpeg", SizeBytes: 100, Pinned: true,
+	})
+	m2, _ := st.CreateMediaItem(ctx, MediaItem{
+		CameraID: cam1.ID, Kind: "recording", Title: "r1", ObjectKey: "o2", ContentType: "video/mp4", SizeBytes: 200, Pinned: false,
+	})
+	gotM1, err := st.GetMediaItem(ctx, m1.ID)
+	if err != nil || gotM1.Title != "s1" || !gotM1.Pinned {
+		t.Fatalf("GetMediaItem = %+v err=%v", gotM1, err)
+	}
+	if _, err := st.GetMediaItem(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing media item, got %v", err)
+	}
+	pinnedOnly, err := st.ListMediaItems(ctx, MediaFilter{CameraID: cam1.ID, PinnedOnly: true})
+	if err != nil || len(pinnedOnly) != 1 || pinnedOnly[0].ID != m1.ID {
+		t.Fatalf("ListMediaItems(PinnedOnly) = %+v err=%v", pinnedOnly, err)
+	}
+	recsOnly, err := st.ListMediaItems(ctx, MediaFilter{Kind: "recording", Limit: 1})
+	if err != nil || len(recsOnly) != 1 || recsOnly[0].ID != m2.ID {
+		t.Fatalf("ListMediaItems(Kind=recording) = %+v err=%v", recsOnly, err)
+	}
+	if err := st.DeleteMediaItem(ctx, m2.ID); err != nil {
+		t.Fatalf("DeleteMediaItem: %v", err)
+	}
+	if err := st.DeleteMediaItem(ctx, m2.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound deleting already-deleted media item, got %v", err)
+	}
+
+	// ListAlertChannels, GetAlertChannel, UpdateAlertChannel
+	ch, err := st.CreateAlertChannel(ctx, AlertChannel{
+		Kind: "telegram", Name: "Bot 1", ConfigJSON: `{"chat_id":"1"}`, Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateAlertChannel: %v", err)
+	}
+	chList, err := st.ListAlertChannels(ctx)
+	if err != nil || len(chList) != 1 || chList[0].ID != ch.ID {
+		t.Fatalf("ListAlertChannels = %+v err=%v", chList, err)
+	}
+	ch.Name = "Bot 1 Updated"
+	ch.Enabled = false
+	ch.ConfigJSON = `{"chat_id":"2"}`
+	if err := st.UpdateAlertChannel(ctx, ch); err != nil {
+		t.Fatalf("UpdateAlertChannel: %v", err)
+	}
+	if err := st.UpdateAlertChannel(ctx, AlertChannel{ID: "missing"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound updating missing channel, got %v", err)
+	}
+	gotCh, err := st.GetAlertChannel(ctx, ch.ID)
+	if err != nil || gotCh.Name != "Bot 1 Updated" || gotCh.Enabled || gotCh.ConfigJSON != `{"chat_id":"2"}` {
+		t.Fatalf("GetAlertChannel = %+v err=%v", gotCh, err)
+	}
+
+	// ListAlertEvents and PruneAlertEvents
+	tOld := time.Date(2026, time.November, 1, 0, 0, 0, 0, time.UTC)
+	tMid := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
+	tNew := time.Date(2026, time.December, 20, 0, 0, 0, 0, time.UTC)
+	_, _ = st.RecordAlertEvent(ctx, AlertEvent{CameraID: cam1.ID, RuleKey: "pi_overheat", DedupeKey: "d1", Message: "old", CreatedAt: tOld})
+	_, _ = st.RecordAlertEvent(ctx, AlertEvent{CameraID: cam1.ID, RuleKey: "pi_overheat", DedupeKey: "d2", Message: "mid", CreatedAt: tMid})
+	_, _ = st.RecordAlertEvent(ctx, AlertEvent{CameraID: cam1.ID, RuleKey: "pi_overheat", DedupeKey: "d3", Message: "new", CreatedAt: tNew})
+
+	allEvs, err := st.ListAlertEvents(ctx, 10)
+	if err != nil || len(allEvs) != 3 || allEvs[0].Message != "new" || allEvs[2].Message != "old" {
+		t.Fatalf("ListAlertEvents = %+v err=%v", allEvs, err)
+	}
+	pruned, err := st.PruneAlertEvents(ctx, tMid.Add(time.Second))
+	if err != nil || pruned != 2 {
+		t.Fatalf("PruneAlertEvents = %d (err=%v), want 2", pruned, err)
+	}
+	remEvs, err := st.ListAlertEvents(ctx, 10)
+	if err != nil || len(remEvs) != 1 || remEvs[0].Message != "new" {
+		t.Fatalf("remaining alert events after prune = %+v err=%v", remEvs, err)
 	}
 }

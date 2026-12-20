@@ -65,6 +65,9 @@ export function ChangePasswordModal(props: {
       role="dialog"
       aria-modal="true"
       aria-labelledby="change-password-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) props.onClose();
+      }}
     >
       <div class="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl">
         <div class="flex items-center justify-between">

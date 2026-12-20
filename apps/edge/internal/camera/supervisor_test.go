@@ -71,7 +71,11 @@ func TestSingleCSIOwnerRejectsStillWhileStreaming(t *testing.T) {
 func writeScript(t *testing.T, dir, name, body string) string {
 	t.Helper()
 	p := filepath.Join(dir, name)
-	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+	// Serialize file creation against concurrent fork/exec in parallel tests to avoid Linux ETXTBSY (Go #22315).
+	syscall.ForkLock.Lock()
+	err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755)
+	syscall.ForkLock.Unlock()
+	if err != nil {
 		t.Fatalf("write script %s: %v", name, err)
 	}
 	return p
@@ -170,10 +174,12 @@ sleep 60
 
 	sup := NewSupervisor(vidBin, stillBin, ffBin, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	sup.gracePeriod = 100 * time.Millisecond
+	sup.liveConfirmDelay = 80 * time.Millisecond
 
 	liveCh := make(chan struct{}, 1)
 	idleCh := make(chan struct{}, 1)
-	onState := func(st protocol.StreamStatus, _ string) {
+	errCh := make(chan string, 1)
+	onState := func(st protocol.StreamStatus, detail string) {
 		switch st {
 		case protocol.StreamStatusLive:
 			select {
@@ -183,6 +189,11 @@ sleep 60
 		case protocol.StreamStatusIdle:
 			select {
 			case idleCh <- struct{}{}:
+			default:
+			}
+		case protocol.StreamStatusError:
+			select {
+			case errCh <- detail:
 			default:
 			}
 		}
@@ -197,6 +208,8 @@ sleep 60
 
 	select {
 	case <-liveCh:
+	case detail := <-errCh:
+		t.Fatalf("unexpected StreamStatusError while waiting for Live: %s", detail)
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for StreamStatusLive")
 	}
@@ -520,5 +533,342 @@ func TestCheckDependenciesReportsPresentAndMissing(t *testing.T) {
 	}
 	if reportAll.Items[len(reportAll.Items)-1].Found {
 		t.Fatal("expected missing thermal_zone0 to report Found=false")
+	}
+}
+
+func TestEarlyExitingPipelineEmitsStartingErrorWithZeroLiveAndClearsStateBeforeCallback(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		vidScript string
+		ffScript  string
+	}{
+		{
+			name:      "rpicam-vid exits early",
+			vidScript: `echo "camera busy" >&2; exit 1`,
+			ffScript:  `sleep 30`,
+		},
+		{
+			name:      "ffmpeg exits early",
+			vidScript: `sleep 30`,
+			ffScript:  `echo "srt auth rejected" >&2; exit 1`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			vidBin := writeScript(t, dir, "vid.sh", tc.vidScript)
+			ffBin := writeScript(t, dir, "ff.sh", tc.ffScript)
+
+			sup := NewSupervisor(vidBin, "rpicam-still", ffBin, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			sup.gracePeriod = 80 * time.Millisecond
+			sup.liveConfirmDelay = 300 * time.Millisecond
+
+			type stateObs struct {
+				status    protocol.StreamStatus
+				streaming bool
+			}
+			var mu sync.Mutex
+			var observed []stateObs
+			termCh := make(chan protocol.StreamStatus, 1)
+
+			err := sup.StartStream(context.Background(), validStreamCmd("1080p15"), func(st protocol.StreamStatus, _ string) {
+				mu.Lock()
+				observed = append(observed, stateObs{status: st, streaming: sup.IsStreaming()})
+				mu.Unlock()
+				if st == protocol.StreamStatusError || st == protocol.StreamStatusIdle {
+					select {
+					case termCh <- st:
+					default:
+					}
+				}
+			})
+			if err != nil {
+				t.Fatalf("StartStream failed: %v", err)
+			}
+
+			select {
+			case got := <-termCh:
+				if got != protocol.StreamStatusError {
+					t.Fatalf("terminal status = %q, want %q", got, protocol.StreamStatusError)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for terminal error state")
+			}
+			sup.StopStream()
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(observed) != 2 {
+				t.Fatalf("expected exactly [Starting, Error], got %+v", observed)
+			}
+			if observed[0].status != protocol.StreamStatusStarting {
+				t.Fatalf("first state = %q, want starting", observed[0].status)
+			}
+			if observed[1].status != protocol.StreamStatusError {
+				t.Fatalf("second state = %q, want error", observed[1].status)
+			}
+			if observed[1].streaming {
+				t.Fatal("expected sup.IsStreaming() == false inside terminal Error callback")
+			}
+		})
+	}
+}
+
+func TestTerminalIdleCallbackSeesIsStreamingFalseAndStartingOutsideOpMu(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	vidBin := writeScript(t, dir, "vid.sh", `sleep 30`)
+	ffBin := writeScript(t, dir, "ff.sh", `sleep 30`)
+
+	sup := NewSupervisor(vidBin, "rpicam-still", ffBin, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	sup.gracePeriod = 80 * time.Millisecond
+	sup.liveConfirmDelay = 80 * time.Millisecond
+
+	startingEntered := make(chan struct{}, 1)
+	releaseStarting := make(chan struct{})
+	liveCh := make(chan struct{}, 1)
+	var idleSawStreaming bool
+	var mu sync.Mutex
+
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- sup.StartStream(context.Background(), validStreamCmd("1080p15"), func(st protocol.StreamStatus, _ string) {
+			switch st {
+			case protocol.StreamStatusStarting:
+				select {
+				case startingEntered <- struct{}{}:
+				default:
+				}
+				<-releaseStarting
+			case protocol.StreamStatusLive:
+				select {
+				case liveCh <- struct{}{}:
+				default:
+				}
+			case protocol.StreamStatusIdle:
+				mu.Lock()
+				idleSawStreaming = sup.IsStreaming()
+				mu.Unlock()
+			}
+		})
+	}()
+
+	// StartStream must return without waiting for slow onState(Starting) callback (runs outside opMu).
+	select {
+	case err := <-startDone:
+		if err != nil {
+			t.Fatalf("StartStream failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseStarting)
+		t.Fatal("StartStream blocked behind slow onState(Starting) callback")
+	}
+
+	select {
+	case <-startingEntered:
+	case <-time.After(2 * time.Second):
+		close(releaseStarting)
+		t.Fatal("timed out waiting for StreamStatusStarting callback")
+	}
+	close(releaseStarting)
+
+	select {
+	case <-liveCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for StreamStatusLive")
+	}
+
+	sup.StopStream()
+	mu.Lock()
+	defer mu.Unlock()
+	if idleSawStreaming {
+		t.Fatal("expected sup.IsStreaming() == false inside terminal Idle callback")
+	}
+}
+
+func TestBuildSRTURLAndStartStreamValidation(t *testing.T) {
+	t.Parallel()
+
+	badAddrs := []string{
+		"",
+		"cam.example.com",
+		" cam.example.com:8890",
+		"cam.example.com:0",
+		"cam.example.com:70000",
+		":8890",
+		"cam.example.com?foo=bar:8890",
+	}
+	for _, addr := range badAddrs {
+		cmd := validStreamCmd("1080p15")
+		cmd.SRTAddress = addr
+		if _, err := BuildSRTURL(cmd); err == nil {
+			t.Fatalf("BuildSRTURL accepted invalid srt_address %q", addr)
+		}
+	}
+
+	// IPv6 host:port must round-trip cleanly.
+	ipv6Cmd := validStreamCmd("1080p15")
+	ipv6Cmd.SRTAddress = "[::1]:8890"
+	gotURL, err := BuildSRTURL(ipv6Cmd)
+	if err != nil {
+		t.Fatalf("BuildSRTURL failed for IPv6 address: %v", err)
+	}
+	if !strings.HasPrefix(gotURL, "srt://[::1]:8890?") {
+		t.Fatalf("unexpected IPv6 srt URL: %s", gotURL)
+	}
+
+	// StartStream must invoke cmd.Validate() before acquiring opMu or spawning processes.
+	sup := NewSupervisor("rpicam-vid", "rpicam-still", "ffmpeg", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	badPassCmd := validStreamCmd("1080p15")
+	badPassCmd.SRTPassphrase = "short" // < 10 chars rejected by cmd.Validate()
+	if err := sup.StartStream(context.Background(), badPassCmd, nil); err == nil {
+		t.Fatal("expected StartStream to reject short SRT passphrase via cmd.Validate()")
+	}
+}
+
+func TestConcurrentSlowCaptureStillAndStartStreamZeroCSIOverlap(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	csiLockDir := filepath.Join(dir, "csi.lock")
+	stillEnteredFile := filepath.Join(dir, "still.entered")
+	overlapFile := filepath.Join(dir, "overlap.flag")
+	vidEnteredFile := filepath.Join(dir, "vid.entered")
+
+	// Both fake rpicam-still and fake rpicam-vid acquire an atomic mkdir lock representing
+	// exclusive CSI hardware ownership. Any concurrent overlap writes overlap.flag and exits non-zero.
+	stillBin := writeScript(t, dir, "still-csi.sh", fmt.Sprintf(`
+if ! mkdir %q 2>/dev/null; then
+  echo "STILL_OVERLAP" > %q
+  exit 2
+fi
+touch %q
+sleep 0.25
+rmdir %q
+printf "FAKEJPEG"
+`, csiLockDir, overlapFile, stillEnteredFile, csiLockDir))
+
+	vidBin := writeScript(t, dir, "vid-csi.sh", fmt.Sprintf(`
+if ! mkdir %q 2>/dev/null; then
+  echo "VID_OVERLAP" > %q
+  exit 2
+fi
+touch %q
+trap 'rmdir %q 2>/dev/null; exit 0' TERM INT
+sleep 30
+`, csiLockDir, overlapFile, vidEnteredFile, csiLockDir))
+
+	ffBin := writeScript(t, dir, "ff-csi.sh", `sleep 30`)
+
+	sup := NewSupervisor(vidBin, stillBin, ffBin, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	sup.gracePeriod = 100 * time.Millisecond
+	sup.liveConfirmDelay = 80 * time.Millisecond
+
+	stillDone := make(chan error, 1)
+	go func() {
+		img, err := sup.CaptureStill(context.Background(), protocol.CameraControls{})
+		if err == nil && string(img) != "FAKEJPEG" {
+			err = fmt.Errorf("unexpected still payload %q", string(img))
+		}
+		stillDone <- err
+	}()
+
+	// Wait until rpicam-still actually owns the CSI device, then invoke StartStream concurrently.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(stillEnteredFile); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(stillEnteredFile); err != nil {
+		t.Fatal("timed out waiting for CaptureStill to acquire CSI")
+	}
+
+	liveCh := make(chan struct{}, 1)
+	startErr := sup.StartStream(context.Background(), validStreamCmd("1080p15"), func(st protocol.StreamStatus, _ string) {
+		if st == protocol.StreamStatusLive {
+			select {
+			case liveCh <- struct{}{}:
+			default:
+			}
+		}
+	})
+	if startErr != nil {
+		t.Fatalf("StartStream failed: %v", startErr)
+	}
+
+	select {
+	case err := <-stillDone:
+		if err != nil {
+			t.Fatalf("CaptureStill failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for CaptureStill to complete")
+	}
+
+	select {
+	case <-liveCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for StreamStatusLive after CaptureStill")
+	}
+
+	sup.StopStream()
+
+	if raw, err := os.ReadFile(overlapFile); err == nil {
+		t.Fatalf("CSI overlap detected (Invariant #1 violated): %s", string(raw))
+	}
+	if _, err := os.Stat(vidEnteredFile); err != nil {
+		t.Fatal("expected fake rpicam-vid to have acquired CSI after CaptureStill finished")
+	}
+}
+
+func TestSupervisorCheckLivenessDetectsWedgedOpMuWithoutBlocking(t *testing.T) {
+	t.Parallel()
+
+	sup := NewSupervisor("rpicam-vid", "rpicam-still", "ffmpeg", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	sup.stillTimeout = 10 * time.Second
+
+	var mu sync.Mutex
+	now := time.Date(2026, time.December, 20, 5, 0, 0, 0, time.UTC)
+	sup.now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+
+	if err := sup.CheckLiveness(); err != nil {
+		t.Fatalf("expected healthy when opMu free, got %v", err)
+	}
+
+	// Simulate an in-flight CSI operation holding opMu.
+	sup.lockOp()
+	defer sup.unlockOp()
+
+	// Within stillTimeout + 5s (15s) -> still healthy.
+	mu.Lock()
+	now = now.Add(14 * time.Second)
+	mu.Unlock()
+	if err := sup.CheckLiveness(); err != nil {
+		t.Fatalf("expected healthy while opMu held 14s <= 15s, got %v", err)
+	}
+
+	// Beyond stillTimeout + 5s -> CheckLiveness must report error immediately without blocking on opMu.
+	mu.Lock()
+	now = now.Add(2 * time.Second)
+	mu.Unlock()
+	start := time.Now()
+	err := sup.CheckLiveness()
+	if err == nil {
+		t.Fatal("expected CheckLiveness error when opMu held past stillTimeout+5s")
+	}
+	if time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("CheckLiveness blocked for %v while opMu was held", time.Since(start))
 	}
 }

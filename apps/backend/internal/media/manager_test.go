@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -303,7 +304,7 @@ func TestStagingRecordingReconcileTimelapseAndQuotaPruning(t *testing.T) {
 	}
 
 	// 2. Hybrid timelapse staging -> assembly -> 2 objects uploaded -> staging deleted.
-	if _, err := mgr.startTimelapseJob(cam, "benchy.3mf", "layer", 30, 24, false); err != nil {
+	if _, err := mgr.startTimelapseJob(cam, "benchy.3mf", "layer", 30, 24, false, false); err != nil {
 		t.Fatalf("startTimelapseJob: %v", err)
 	}
 	if err := mgr.stageTimelapseFrame(cam, "", 1, []byte("frame-1")); err != nil {
@@ -471,7 +472,7 @@ func TestRotationTempFailureCleanupAndDeleteCameraMedia(t *testing.T) {
 	}
 
 	// Start a timelapse and add an unindexed object under the camera prefix.
-	_, _ = mgr.startTimelapseJob(cam, "Active Job", "layer", 30, 24, false)
+	_, _ = mgr.startTimelapseJob(cam, "Active Job", "layer", 30, 24, false, false)
 	unindexedKey := "cameras/rot-cam/snapshots/2026/12/stray.jpg"
 	if err := ms.Put(ctx, unindexedKey, bytes.NewReader([]byte("stray")), 5, "image/jpeg"); err != nil {
 		t.Fatalf("put stray object: %v", err)
@@ -487,7 +488,11 @@ func TestRotationTempFailureCleanupAndDeleteCameraMedia(t *testing.T) {
 	if _, err := os.Stat(segDir); !os.IsNotExist(err) {
 		t.Fatalf("expected recordings staging dir removed, err=%v", err)
 	}
-	remainingObjs, err := ms.List(ctx, storage.BuildCameraPrefix("", cam.Slug))
+	camPrefix, err := storage.BuildCameraPrefix("", cam.Slug)
+	if err != nil {
+		t.Fatalf("BuildCameraPrefix: %v", err)
+	}
+	remainingObjs, err := ms.List(ctx, camPrefix)
 	if err != nil || len(remainingObjs) != 0 {
 		t.Fatalf("expected 0 remaining objects under camera prefix, got %+v (err=%v)", remainingObjs, err)
 	}
@@ -540,7 +545,7 @@ func TestBackupKeepDaysPruningAndShutdownDrain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateCamera: %v", err)
 	}
-	_, _ = mgr.startTimelapseJob(cam, "Drain Print", "layer", 30, 24, false)
+	_, _ = mgr.startTimelapseJob(cam, "Drain Print", "layer", 30, 24, false, false)
 	_ = mgr.stageTimelapseFrame(cam, "", 1, []byte("f1"))
 	_ = mgr.stageTimelapseFrame(cam, "", 2, []byte("f2"))
 
@@ -560,5 +565,478 @@ func TestBackupKeepDaysPruningAndShutdownDrain(t *testing.T) {
 	}
 	if !tr.assembleDone.Load() {
 		t.Fatal("expected Shutdown to wait for in-flight timelapse assembly to finish")
+	}
+}
+
+func TestFFmpegDisplayRotationFlagsAndValidation(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	argsFile := filepath.Join(tmp, "args.txt")
+	captureScript := filepath.Join(tmp, "fake-ffmpeg.sh")
+	scriptBody := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"" + argsFile + "\"\n"
+	if err := os.WriteFile(captureScript, []byte(scriptBody), 0o755); err != nil {
+		t.Fatalf("write fake-ffmpeg: %v", err)
+	}
+	ff := NewFFmpeg(captureScript)
+
+	readArgs := func() []string {
+		t.Helper()
+		b, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatalf("read args: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+		return lines
+	}
+	indexOf := func(slice []string, target string) int {
+		for i, v := range slice {
+			if v == target {
+				return i
+			}
+		}
+		return -1
+	}
+
+	// 1. ApplyRotationMetadata: 90 CW -> -display_rotation:v:0 -90 BEFORE -i.
+	if err := ff.ApplyRotationMetadata(context.Background(), "/in.mp4", "/out.mp4", 90); err != nil {
+		t.Fatalf("ApplyRotationMetadata 90: %v", err)
+	}
+	args := readArgs()
+	rotIdx := indexOf(args, "-display_rotation:v:0")
+	inIdx := indexOf(args, "-i")
+	if rotIdx < 0 || inIdx < 0 || rotIdx >= inIdx || args[rotIdx+1] != "-90" {
+		t.Fatalf("expected -display_rotation:v:0 -90 before -i, got %v", args)
+	}
+	if indexOf(args, "-metadata:s:v:0") != -1 {
+		t.Fatalf("deprecated -metadata:s:v:0 must not be used: %v", args)
+	}
+
+	// 2. ApplyRotationMetadata: 270 CW -> -display_rotation:v:0 90 BEFORE -i.
+	if err := ff.ApplyRotationMetadata(context.Background(), "/in.mp4", "/out.mp4", 270); err != nil {
+		t.Fatalf("ApplyRotationMetadata 270: %v", err)
+	}
+	args = readArgs()
+	rotIdx = indexOf(args, "-display_rotation:v:0")
+	inIdx = indexOf(args, "-i")
+	if rotIdx < 0 || rotIdx >= inIdx || args[rotIdx+1] != "90" {
+		t.Fatalf("expected -display_rotation:v:0 90 before -i, got %v", args)
+	}
+
+	// 3. Invalid rotation rejected.
+	for _, bad := range []int{0, 45, 180, -90} {
+		if err := ff.ApplyRotationMetadata(context.Background(), "/in.mp4", "/out.mp4", bad); err == nil {
+			t.Fatalf("expected ApplyRotationMetadata(%d) to fail", bad)
+		}
+	}
+
+	// 4. AssembleTimelapse: -noautorotate -display_rotation:v:0 -90 BEFORE -i.
+	if err := ff.AssembleTimelapse(context.Background(), tmp, filepath.Join(tmp, "out.mp4"), 24, 90); err != nil {
+		t.Fatalf("AssembleTimelapse 90: %v", err)
+	}
+	args = readArgs()
+	noAutoIdx := indexOf(args, "-noautorotate")
+	rotIdx = indexOf(args, "-display_rotation:v:0")
+	inIdx = indexOf(args, "-i")
+	if noAutoIdx < 0 || rotIdx < 0 || inIdx < 0 || noAutoIdx >= inIdx || rotIdx >= inIdx || args[rotIdx+1] != "-90" {
+		t.Fatalf("expected -noautorotate -display_rotation:v:0 -90 before -i, got %v", args)
+	}
+	if err := ff.AssembleTimelapse(context.Background(), tmp, filepath.Join(tmp, "out.mp4"), 24, 180); err == nil {
+		t.Fatal("expected AssembleTimelapse with invalid display rotation 180 to fail")
+	}
+
+	// 5. Optional real ffmpeg/ffprobe verification of MP4 Display Matrix if installed.
+	if ffmpegPath, err := exec.LookPath("ffmpeg"); err == nil {
+		if ffprobePath, err := exec.LookPath("ffprobe"); err == nil {
+			framesDir := filepath.Join(tmp, "real_frames")
+			_ = os.MkdirAll(framesDir, 0o750)
+			for i := 1; i <= 2; i++ {
+				framePath := filepath.Join(framesDir, "frame_00000"+string(rune('0'+i))+".jpg")
+				gen := exec.Command(ffmpegPath, "-hide_banner", "-loglevel", "error", "-y",
+					"-f", "lavfi", "-i", "color=c=blue:s=64x48:d=0.1", "-frames:v", "1", framePath)
+				if out, gErr := gen.CombinedOutput(); gErr != nil {
+					t.Skipf("ffmpeg lavfi color unavailable: %v (%s)", gErr, string(out))
+				}
+			}
+			realFF := NewFFmpeg(ffmpegPath)
+			outMP4 := filepath.Join(tmp, "rotated.mp4")
+			if err := realFF.AssembleTimelapse(context.Background(), framesDir, outMP4, 24, 90); err != nil {
+				t.Fatalf("real AssembleTimelapse: %v", err)
+			}
+			probe := exec.Command(ffprobePath, "-v", "error", "-select_streams", "v:0",
+				"-show_entries", "stream_side_data=rotation", "-of", "default=noprint_wrappers=1:nokey=1", outMP4)
+			out, pErr := probe.Output()
+			if pErr == nil && strings.TrimSpace(string(out)) != "" {
+				if strings.TrimSpace(string(out)) != "-90" {
+					t.Fatalf("ffprobe display matrix rotation=%q, want -90", strings.TrimSpace(string(out)))
+				}
+			}
+		}
+	}
+}
+
+type posterTrackingTranscoder struct {
+	fakeTranscoder
+	mu         sync.Mutex
+	thumbIn    string
+	thumbErr   error
+	thumbBytes []byte
+}
+
+func (p *posterTrackingTranscoder) GenerateThumbnail(_ context.Context, inputPath, outputPath string) error {
+	p.mu.Lock()
+	p.thumbIn = inputPath
+	err := p.thumbErr
+	tb := p.thumbBytes
+	p.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if tb == nil {
+		tb = []byte("upright-mp4-poster")
+	}
+	return os.WriteFile(outputPath, tb, 0o640)
+}
+
+func TestTimelapsePosterGenerationPausePreservationManualImmunityAndConflict(t *testing.T) {
+	t.Parallel()
+
+	tr := &posterTrackingTranscoder{}
+	mgr, st, ms, h, stagingDir := newTestMediaEnv(t, tr)
+	ctx := context.Background()
+
+	cam, err := st.CreateCamera(ctx, "A1 Mini", "a1-mini", "hash-tl")
+	if err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+	sessID := h.RegisterEdge(cam, &mockEdgeSender{})
+	liveEnv, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{Status: protocol.StreamStatusLive})
+	h.HandleEdgeEnvelope(cam.ID, sessID, liveEnv)
+
+	// 1. Start manual timelapse with trigger_mode="layer" while automatic TimelapseConfig.Enabled=false.
+	cam.TimelapseConfig.Enabled = false
+	cam.TimelapseConfig.IntervalSec = 45
+	_ = st.UpdateCamera(ctx, cam)
+
+	status, err := mgr.StartManualTimelapse(ctx, cam, protocol.StartTimelapseRequest{
+		Title:       "Manual Layer Job",
+		TriggerMode: "layer",
+		IntervalSec: 15,
+		OutputFPS:   24,
+	})
+	if err != nil {
+		t.Fatalf("StartManualTimelapse: %v", err)
+	}
+	if status.IntervalSec != 15 {
+		t.Fatalf("expected IntervalSec=15 in TimelapseStatus, got %d", status.IntervalSec)
+	}
+
+	// Second StartManualTimelapse must return ErrTimelapseAlreadyActive without deleting frames.
+	if _, err := mgr.StartManualTimelapse(ctx, cam, protocol.StartTimelapseRequest{Title: "Conflict"}); !errors.Is(err, ErrTimelapseAlreadyActive) {
+		t.Fatalf("expected ErrTimelapseAlreadyActive, got %v", err)
+	}
+
+	// PrintStarted must preserve the manual job.
+	mgr.HandlePrintEvent(ctx, hub.PrintEvent{
+		Kind:   hub.PrintStarted,
+		Camera: cam,
+		State:  protocol.PrinterState{GCodeState: "RUNNING", SubtaskName: "other.3mf"},
+	})
+	if cur := mgr.ActiveTimelapse(cam.ID); cur == nil || !cur.Manual || cur.JobID != status.JobID {
+		t.Fatalf("PrintStarted clobbered manual job: %+v", cur)
+	}
+
+	// LayerAdvanced must capture frames for manual layer job even when TimelapseConfig.Enabled == false!
+	mgr.HandlePrintEvent(ctx, hub.PrintEvent{
+		Kind:   hub.LayerAdvanced,
+		Camera: cam,
+		State:  protocol.PrinterState{GCodeState: "RUNNING", LayerNum: 1},
+	})
+	mgr.HandlePrintEvent(ctx, hub.PrintEvent{
+		Kind:   hub.LayerAdvanced,
+		Camera: cam,
+		State:  protocol.PrinterState{GCodeState: "RUNNING", LayerNum: 2},
+	})
+	if cur := mgr.ActiveTimelapse(cam.ID); cur == nil || cur.FrameCount != 2 {
+		t.Fatalf("expected 2 frames captured for manual layer job, got %+v", cur)
+	}
+
+	// PrintFinished and PrintFailed must ignore manual jobs.
+	mgr.HandlePrintEvent(ctx, hub.PrintEvent{Kind: hub.PrintFinished, Camera: cam})
+	mgr.HandlePrintEvent(ctx, hub.PrintEvent{Kind: hub.PrintFailed, Camera: cam})
+	if cur := mgr.ActiveTimelapse(cam.ID); cur == nil || cur.JobID != status.JobID {
+		t.Fatalf("manual job must remain active across PrintFinished/PrintFailed: %+v", cur)
+	}
+
+	// Finish manual job -> poster must be generated from outMP4 and temp file cleaned up.
+	item, err := mgr.FinishManualTimelapse(ctx, cam, false)
+	if err != nil || item == nil || item.ThumbKey == "" {
+		t.Fatalf("FinishManualTimelapse: item=%+v err=%v", item, err)
+	}
+	tr.mu.Lock()
+	thumbIn := tr.thumbIn
+	tr.mu.Unlock()
+	if !strings.HasSuffix(thumbIn, ".mp4") {
+		t.Fatalf("expected GenerateThumbnail called on outMP4, got %q", thumbIn)
+	}
+	stream, err := ms.GetRange(ctx, item.ThumbKey, nil)
+	if err != nil {
+		t.Fatalf("GetRange thumb: %v", err)
+	}
+	thumbData, _ := io.ReadAll(stream.Body)
+	_ = stream.Body.Close()
+	if string(thumbData) != "upright-mp4-poster" {
+		t.Fatalf("thumb bytes=%q, want upright-mp4-poster", string(thumbData))
+	}
+	tmpEntries, _ := os.ReadDir(filepath.Join(stagingDir, "tmp"))
+	if len(tmpEntries) != 0 {
+		t.Fatalf("expected staging/tmp empty after poster cleanup, got %d files", len(tmpEntries))
+	}
+
+	// 2. Automatic job: PAUSE -> RUNNING and same-subtask PrintStarted must preserve active job & frames.
+	cam.TimelapseConfig.Enabled = true
+	cam.TimelapseConfig.TriggerMode = "layer"
+	mgr.HandlePrintEvent(ctx, hub.PrintEvent{
+		Kind:   hub.PrintStarted,
+		Camera: cam,
+		State:  protocol.PrinterState{GCodeState: "RUNNING", SubtaskName: "benchy.3mf"},
+	})
+	autoJob := mgr.ActiveTimelapse(cam.ID)
+	if autoJob == nil || autoJob.Manual {
+		t.Fatalf("expected active automatic job, got %+v", autoJob)
+	}
+	mgr.HandlePrintEvent(ctx, hub.PrintEvent{
+		Kind:   hub.LayerAdvanced,
+		Camera: cam,
+		State:  protocol.PrinterState{GCodeState: "RUNNING", SubtaskName: "benchy.3mf", LayerNum: 1},
+	})
+	// Simulate PAUSE -> RUNNING PrintStarted event.
+	mgr.HandlePrintEvent(ctx, hub.PrintEvent{
+		Kind:   hub.PrintStarted,
+		Camera: cam,
+		Prev:   protocol.PrinterState{GCodeState: "PAUSE"},
+		State:  protocol.PrinterState{GCodeState: "RUNNING", SubtaskName: "benchy.3mf"},
+	})
+	if cur := mgr.ActiveTimelapse(cam.ID); cur == nil || cur.JobID != autoJob.JobID || cur.FrameCount != 1 {
+		t.Fatalf("PAUSE->RUNNING clobbered active job: %+v", cur)
+	}
+}
+
+func TestAsyncPrintFinishedDedupAndRollbackSurvivesCancelledCtx(t *testing.T) {
+	t.Parallel()
+
+	tr := &fakeTranscoder{
+		assembleDelay:   120 * time.Millisecond,
+		assembleStarted: make(chan struct{}, 2),
+	}
+	mgr, st, ms, h, stagingDir := newTestMediaEnv(t, tr)
+	ctx := context.Background()
+
+	cam, err := st.CreateCamera(ctx, "Async Cam", "async-cam", "hash-async")
+	if err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+	sessID := h.RegisterEdge(cam, &mockEdgeSender{})
+	liveEnv, _ := protocol.NewEnvelope(protocol.TypeStreamState, "", protocol.StreamStateEvent{Status: protocol.StreamStatusLive})
+	h.HandleEdgeEnvelope(cam.ID, sessID, liveEnv)
+
+	cam.TimelapseConfig.Enabled = true
+	cam.TimelapseConfig.TriggerMode = "layer"
+	mgr.HandlePrintEvent(ctx, hub.PrintEvent{
+		Kind:   hub.PrintStarted,
+		Camera: cam,
+		State:  protocol.PrinterState{GCodeState: "RUNNING", SubtaskName: "fast-finish.3mf"},
+	})
+	mgr.HandlePrintEvent(ctx, hub.PrintEvent{
+		Kind:   hub.LayerAdvanced,
+		Camera: cam,
+		State:  protocol.PrinterState{GCodeState: "RUNNING", LayerNum: 1},
+	})
+	mgr.HandlePrintEvent(ctx, hub.PrintEvent{
+		Kind:   hub.LayerAdvanced,
+		Camera: cam,
+		State:  protocol.PrinterState{GCodeState: "RUNNING", LayerNum: 2},
+	})
+
+	// 1. PrintFinished returns immediately and detaches active job synchronously.
+	start := time.Now()
+	mgr.HandlePrintEvent(ctx, hub.PrintEvent{
+		Kind:   hub.PrintFinished,
+		Camera: cam,
+		State:  protocol.PrinterState{GCodeState: "FINISH", SubtaskName: "fast-finish.3mf"},
+	})
+	if elapsed := time.Since(start); elapsed >= 80*time.Millisecond {
+		t.Fatalf("HandlePrintEvent(PrintFinished) blocked for %s", elapsed)
+	}
+	if mgr.ActiveTimelapse(cam.ID) != nil {
+		t.Fatal("expected active timelapse detached synchronously on PrintFinished")
+	}
+
+	// Wait for async assembly to start, then concurrently invoke ReconcileOrphanedTimelapses.
+	select {
+	case <-tr.assembleStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for async assembly to start")
+	}
+	mgr.ReconcileOrphanedTimelapses(ctx)
+
+	// Wait for async assembly to finish.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		items, _ := st.ListMediaItems(ctx, store.MediaFilter{CameraID: cam.ID, Kind: "timelapse"})
+		if len(items) == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	items, _ := st.ListMediaItems(ctx, store.MediaFilter{CameraID: cam.ID, Kind: "timelapse"})
+	if len(items) != 1 {
+		t.Fatalf("expected exactly 1 timelapse (no duplicate from ReconcileOrphanedTimelapses), got %d", len(items))
+	}
+
+	// 2. Rollback cleanup survives canceled caller ctx (object is deleted from MediaStore even when DB fails on canceled ctx).
+	cancelCtx, cancel := context.WithCancel(ctx)
+	// Wrap ms to cancel ctx right after Put succeeds, causing store.CreateMediaItem(cancelCtx, ...) to fail!
+	cancelOnPutMS := &hookMediaStore{
+		MediaStore: ms,
+		afterPut: func() {
+			cancel()
+		},
+	}
+	mgr.mediaStore = cancelOnPutMS
+	if _, err := mgr.saveSnapshotBytes(cancelCtx, cam, []byte("snap-bytes"), "Cancel Test"); err == nil {
+		t.Fatal("expected saveSnapshotBytes to fail when ctx canceled before DB insert")
+	}
+	if cancelOnPutMS.deleteCalls.Load() != 1 {
+		t.Fatalf("expected rollback Delete to run despite canceled caller ctx, deleteCalls=%d", cancelOnPutMS.deleteCalls.Load())
+	}
+	camPrefix, _ := storage.BuildCameraPrefix("", cam.Slug)
+	objs, _ := ms.List(ctx, camPrefix)
+	for _, o := range objs {
+		if strings.Contains(o.Key, "/snapshots/") {
+			t.Fatalf("leaked untracked snapshot object %q after rollback", o.Key)
+		}
+	}
+
+	// 3. Startup tmp sweep cleans leftover crash files.
+	tmpDir := filepath.Join(stagingDir, "tmp")
+	_ = os.MkdirAll(tmpDir, 0o750)
+	staleFile := filepath.Join(tmpDir, "rot-crashed.mp4")
+	_ = os.WriteFile(staleFile, []byte("leftover"), 0o640)
+	mgr.sweepStagingTmp()
+	if _, err := os.Stat(staleFile); !os.IsNotExist(err) {
+		t.Fatalf("expected stale tmp file swept, err=%v", err)
+	}
+}
+
+type hookMediaStore struct {
+	storage.MediaStore
+	afterPut    func()
+	deleteCalls atomic.Int32
+}
+
+func (h *hookMediaStore) Put(ctx context.Context, key string, r io.Reader, size int64, ct string) error {
+	err := h.MediaStore.Put(ctx, key, r, size, ct)
+	if err == nil && h.afterPut != nil {
+		h.afterPut()
+	}
+	return err
+}
+
+func (h *hookMediaStore) Delete(ctx context.Context, key string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	h.deleteCalls.Add(1)
+	return h.MediaStore.Delete(ctx, key)
+}
+
+type blockingPutMediaStore struct {
+	storage.MediaStore
+	putStarted chan struct{}
+	allowPut   chan struct{}
+}
+
+func (b *blockingPutMediaStore) Put(ctx context.Context, key string, r io.Reader, size int64, ct string) error {
+	select {
+	case b.putStarted <- struct{}{}:
+	default:
+	}
+	select {
+	case <-b.allowPut:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return b.MediaStore.Put(ctx, key, r, size, ct)
+}
+
+func TestRunStagingWatcherInFlightUploadDrainOnShutdown(t *testing.T) {
+	t.Parallel()
+
+	tr := &fakeTranscoder{}
+	mgr, st, ms, _, stagingDir := newTestMediaEnv(t, tr)
+	ctx := context.Background()
+
+	cam, err := st.CreateCamera(ctx, "Watcher Drain", "watcher-drain", "hash-wd")
+	if err != nil {
+		t.Fatalf("CreateCamera: %v", err)
+	}
+
+	bp := &blockingPutMediaStore{
+		MediaStore: ms,
+		putStarted: make(chan struct{}, 1),
+		allowPut:   make(chan struct{}),
+	}
+	mgr.mediaStore = bp
+
+	segDir := filepath.Join(stagingDir, "recordings", cam.StreamPath())
+	if err := os.MkdirAll(segDir, 0o750); err != nil {
+		t.Fatalf("mkdir segDir: %v", err)
+	}
+	segPath := filepath.Join(segDir, "seg-drain.mp4")
+	if err := os.WriteFile(segPath, []byte("recording-data"), 0o640); err != nil {
+		t.Fatalf("write seg: %v", err)
+	}
+	time.Sleep(15 * time.Millisecond)
+
+	loopCtx, cancelLoop := context.WithCancel(ctx)
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		mgr.RunStagingWatcher(loopCtx)
+	}()
+
+	select {
+	case <-bp.putStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for staged upload to start")
+	}
+
+	// Cancel loop scheduling context FIRST, just like main.go shutdown.
+	// The in-flight upload on mgr.workCtx must NOT be aborted!
+	cancelLoop()
+
+	shutDone := make(chan error, 1)
+	go func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		shutDone <- mgr.Shutdown(shutCtx)
+	}()
+
+	// Give Shutdown a moment to begin waiting, then let the upload finish.
+	time.Sleep(30 * time.Millisecond)
+	close(bp.allowPut)
+
+	if err := <-shutDone; err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+	<-watcherDone
+
+	items, err := st.ListMediaItems(ctx, store.MediaFilter{CameraID: cam.ID, Kind: "recording"})
+	if err != nil || len(items) != 1 {
+		t.Fatalf("expected in-flight upload to complete cleanly during Shutdown drain, got %d items (err=%v)", len(items), err)
+	}
+	if _, err := os.Stat(segPath); !os.IsNotExist(err) {
+		t.Fatalf("expected staged segment deleted after drained upload, err=%v", err)
 	}
 }

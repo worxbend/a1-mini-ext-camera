@@ -225,6 +225,59 @@ func (s *Store) DeleteCamera(ctx context.Context, id string) error {
 	return nil
 }
 
+// DeleteCameraReturningMediaKeys atomically collects all remaining media object/thumb keys
+// for camera id and deletes the camera row (cascading media_items) in one writer transaction.
+func (s *Store) DeleteCameraReturningMediaKeys(ctx context.Context, id string) ([]MediaObjectKeys, error) {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin delete camera tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT object_key, thumb_key
+		FROM media_items
+		WHERE camera_id = ?
+		ORDER BY created_at ASC
+	`, id)
+	if err != nil {
+		return nil, fmt.Errorf("list camera media keys in delete tx: %w", err)
+	}
+	keys := make([]MediaObjectKeys, 0)
+	for rows.Next() {
+		var k MediaObjectKeys
+		if err := rows.Scan(&k.ObjectKey, &k.ThumbKey); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		keys = append(keys, k)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM cameras WHERE id = ?`, id)
+	if err != nil {
+		return nil, fmt.Errorf("delete camera: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, ErrNotFound
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit delete camera tx: %w", err)
+	}
+	return keys, nil
+}
+
 type rowScanner interface {
 	Scan(dest ...any) error
 }

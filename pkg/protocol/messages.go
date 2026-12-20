@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -71,6 +72,75 @@ const (
 	StreamModeOnDemand StreamMode = "on_demand"
 	StreamModeAlwaysOn StreamMode = "always_on"
 )
+
+// Validate checks that m is a supported stream mode.
+func (m StreamMode) Validate() error {
+	switch m {
+	case StreamModeOnDemand, StreamModeAlwaysOn:
+		return nil
+	default:
+		return fmt.Errorf("invalid stream mode %q", m)
+	}
+}
+
+// AWBMode identifies a supported rpicam auto white balance preset.
+type AWBMode string
+
+const (
+	AWBModeAuto        AWBMode = "auto"
+	AWBModeTungsten    AWBMode = "tungsten"
+	AWBModeFluorescent AWBMode = "fluorescent"
+	AWBModeIndoor      AWBMode = "indoor"
+	AWBModeDaylight    AWBMode = "daylight"
+	AWBModeCloudy      AWBMode = "cloudy"
+)
+
+// Validate checks that m is a supported rpicam AWB preset.
+func (m AWBMode) Validate() error {
+	switch m {
+	case AWBModeAuto, AWBModeTungsten, AWBModeFluorescent, AWBModeIndoor, AWBModeDaylight, AWBModeCloudy:
+		return nil
+	default:
+		return fmt.Errorf("invalid awb mode %q", m)
+	}
+}
+
+// TimelapseTriggerMode selects how frames are triggered during a timelapse job.
+type TimelapseTriggerMode string
+
+const (
+	TimelapseTriggerLayer    TimelapseTriggerMode = "layer"
+	TimelapseTriggerInterval TimelapseTriggerMode = "interval"
+	TimelapseTriggerBoth     TimelapseTriggerMode = "both"
+)
+
+// Validate checks that m is a supported timelapse trigger mode.
+func (m TimelapseTriggerMode) Validate() error {
+	switch m {
+	case TimelapseTriggerLayer, TimelapseTriggerInterval, TimelapseTriggerBoth:
+		return nil
+	default:
+		return fmt.Errorf("invalid trigger_mode %q", m)
+	}
+}
+
+// FrameCaptureReason identifies why an idle-capture still JPEG was requested.
+type FrameCaptureReason string
+
+const (
+	FrameCaptureReasonSnapshot  FrameCaptureReason = "snapshot"
+	FrameCaptureReasonTimelapse FrameCaptureReason = "timelapse"
+)
+
+// Validate checks that r is a supported frame capture reason.
+func (r FrameCaptureReason) Validate() error {
+	switch r {
+	case FrameCaptureReasonSnapshot, FrameCaptureReasonTimelapse:
+		return nil
+	default:
+		return fmt.Errorf("invalid frame capture reason %q", r)
+	}
+}
 
 // StreamStatus describes the runtime state of the Pi camera pipeline.
 type StreamStatus string
@@ -156,8 +226,8 @@ func (c CameraControls) DisplayRotationDeg() int {
 
 // Normalize returns a copy of c with defaults applied (empty AWB becomes "auto").
 func (c CameraControls) Normalize() CameraControls {
-	if c.AWB == "" {
-		c.AWB = "auto"
+	if strings.TrimSpace(c.AWB) == "" {
+		c.AWB = string(AWBModeAuto)
 	}
 	return c
 }
@@ -172,10 +242,10 @@ func (c CameraControls) Validate() error {
 	if math.IsNaN(c.EV) || math.IsInf(c.EV, 0) || c.EV < -2.0 || c.EV > 2.0 {
 		return fmt.Errorf("invalid ev %.2f (must be finite and -2.0..2.0)", c.EV)
 	}
-	switch c.AWB {
-	case "", "auto", "tungsten", "fluorescent", "indoor", "daylight", "cloudy":
-	default:
-		return fmt.Errorf("invalid awb mode %q", c.AWB)
+	if c.AWB != "" {
+		if err := AWBMode(c.AWB).Validate(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -192,7 +262,7 @@ type TimelapseConfig struct {
 func DefaultTimelapseConfig() TimelapseConfig {
 	return TimelapseConfig{
 		Enabled:     true,
-		TriggerMode: "layer",
+		TriggerMode: string(TimelapseTriggerLayer),
 		IntervalSec: 30,
 		OutputFPS:   24,
 	}
@@ -200,18 +270,18 @@ func DefaultTimelapseConfig() TimelapseConfig {
 
 // Normalize returns a copy of c with defaults applied (empty TriggerMode becomes "layer").
 func (c TimelapseConfig) Normalize() TimelapseConfig {
-	if c.TriggerMode == "" {
-		c.TriggerMode = "layer"
+	if strings.TrimSpace(c.TriggerMode) == "" {
+		c.TriggerMode = string(TimelapseTriggerLayer)
 	}
 	return c
 }
 
 // Validate checks timelapse configuration bounds.
 func (c TimelapseConfig) Validate() error {
-	switch c.TriggerMode {
-	case "", "layer", "interval", "both":
-	default:
-		return fmt.Errorf("invalid trigger_mode %q", c.TriggerMode)
+	if c.TriggerMode != "" {
+		if err := TimelapseTriggerMode(c.TriggerMode).Validate(); err != nil {
+			return err
+		}
 	}
 	if c.IntervalSec < 5 || c.IntervalSec > 3600 {
 		return fmt.Errorf("invalid interval_sec %d (must be 5..3600)", c.IntervalSec)
@@ -241,21 +311,60 @@ func (c StartStreamCommand) Validate() error {
 	if err := c.Controls.Validate(); err != nil {
 		return fmt.Errorf("controls: %w", err)
 	}
-	host, portStr, err := net.SplitHostPort(strings.TrimSpace(c.SRTAddress))
-	if err != nil || strings.TrimSpace(host) == "" {
-		return fmt.Errorf("invalid srt_address %q (expected host:port)", c.SRTAddress)
+	if c.SRTAddress == "" || c.SRTAddress != strings.TrimSpace(c.SRTAddress) {
+		return fmt.Errorf("invalid srt_address %q (expected trimmed host:port)", c.SRTAddress)
+	}
+	host, portStr, err := net.SplitHostPort(c.SRTAddress)
+	if err != nil || !isValidSRTHost(host) {
+		return fmt.Errorf("invalid srt_address %q (expected valid host:port)", c.SRTAddress)
 	}
 	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
+	if err != nil || port < 1 || port > 65535 || portStr != strconv.Itoa(port) {
 		return fmt.Errorf("invalid srt_address port %q", portStr)
 	}
 	if len(c.SRTPassphrase) != 0 && (len(c.SRTPassphrase) < 10 || len(c.SRTPassphrase) > 79) {
 		return fmt.Errorf("invalid srt_passphrase length %d (must be 0 or 10..79)", len(c.SRTPassphrase))
 	}
+	if hasControlChar(c.SRTPassphrase) {
+		return errors.New("srt_passphrase contains control characters")
+	}
 	if _, err := c.FormatSRTStreamID(); err != nil {
 		return err
 	}
 	return nil
+}
+
+func isValidSRTHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Zone() == ""
+	}
+	if len(host) > 253 || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			b := label[i]
+			if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // FormatSRTStreamID formats the standard SRT streamid accepted by MediaMTX's authHTTPAddress parser.
@@ -290,13 +399,49 @@ type UpdateControlsCommand struct {
 	Controls CameraControls `json:"controls"`
 }
 
+// Validate checks the updated profile and camera controls.
+func (c UpdateControlsCommand) Validate() error {
+	if err := c.Profile.Validate(); err != nil {
+		return fmt.Errorf("profile: %w", err)
+	}
+	if err := c.Controls.Validate(); err != nil {
+		return fmt.Errorf("controls: %w", err)
+	}
+	return nil
+}
+
 // CaptureFrameCommand asks apps/edge to capture a single still JPEG if CSI is currently idle.
 type CaptureFrameCommand struct {
-	Reason      string         `json:"reason"` // "snapshot" or "timelapse"
-	PrintJobID  string         `json:"print_job_id,omitempty"`
-	LayerNum    int            `json:"layer_num,omitempty"`
-	Controls    CameraControls `json:"controls"`
-	UploadToken string         `json:"upload_token"`
+	Reason      FrameCaptureReason `json:"reason"` // "snapshot" or "timelapse"
+	PrintJobID  string             `json:"print_job_id,omitempty"`
+	LayerNum    int                `json:"layer_num,omitempty"`
+	Controls    CameraControls     `json:"controls"`
+	UploadToken string             `json:"upload_token"`
+}
+
+// Validate checks frame capture parameters and ensures the upload token is well-formed.
+func (c CaptureFrameCommand) Validate() error {
+	if err := c.Reason.Validate(); err != nil {
+		return err
+	}
+	if err := c.Controls.Validate(); err != nil {
+		return fmt.Errorf("controls: %w", err)
+	}
+	if c.LayerNum < 0 {
+		return fmt.Errorf("invalid layer_num %d", c.LayerNum)
+	}
+	if hasControlChar(c.PrintJobID) {
+		return errors.New("print_job_id contains control characters")
+	}
+	if c.UploadToken == "" || c.UploadToken != strings.TrimSpace(c.UploadToken) {
+		return errors.New("upload_token is required")
+	}
+	for _, r := range c.UploadToken {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return errors.New("upload_token contains invalid characters")
+		}
+	}
+	return nil
 }
 
 // FrameResultPayload notifies the backend of a capture_frame outcome (e.g. busy_streaming or error).
@@ -344,19 +489,20 @@ type PiTelemetry struct {
 
 // PrinterState is a normalized, strictly read-only snapshot from Bambu Lab A1 mini LAN MQTT.
 type PrinterState struct {
-	Connected       bool      `json:"connected"`
-	GCodeState      string    `json:"gcode_state"` // IDLE, PREPARE, RUNNING, PAUSE, FINISH, FAILED
-	SubtaskName     string    `json:"subtask_name,omitempty"`
-	LayerNum        int       `json:"layer_num"`
-	TotalLayerNum   int       `json:"total_layer_num"`
-	ProgressPct     int       `json:"progress_pct"`
-	RemainingMin    int       `json:"remaining_min"`
-	NozzleTempC     float64   `json:"nozzle_temp_c"`
-	NozzleTargetC   float64   `json:"nozzle_target_c"`
-	BedTempC        float64   `json:"bed_temp_c"`
-	BedTargetC      float64   `json:"bed_target_c"`
-	PrintSpeedLevel int       `json:"print_speed_level,omitempty"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	Connected            bool      `json:"connected"`
+	GCodeState           string    `json:"gcode_state"` // IDLE, PREPARE, RUNNING, PAUSE, FINISH, FAILED
+	SubtaskName          string    `json:"subtask_name,omitempty"`
+	LayerNum             int       `json:"layer_num"`
+	TotalLayerNum        int       `json:"total_layer_num"`
+	ProgressPct          int       `json:"progress_pct"`
+	RemainingMin         int       `json:"remaining_min"`
+	NozzleTempC          float64   `json:"nozzle_temp_c"`
+	NozzleTargetC        float64   `json:"nozzle_target_c"`
+	BedTempC             float64   `json:"bed_temp_c"`
+	BedTargetC           float64   `json:"bed_target_c"`
+	PrintSpeedLevel      int       `json:"print_speed_level,omitempty"`
+	UpdatedAt            time.Time `json:"updated_at"`
+	subtaskFromGCodeFile bool
 }
 
 // PrinterDelta represents a partial update emitted by Bambu Lab's local MQTT report topic.
@@ -389,53 +535,88 @@ func (s *PrinterState) ApplyDelta(d PrinterDelta, at time.Time) {
 		}
 	}
 
-	enteringIdle := d.GCodeState != nil && newState == "IDLE"
-	startingNewPrint := (prevState == "" || prevState == "IDLE" || prevState == "FINISH" || prevState == "FAILED") &&
-		(newState == "PREPARE" || newState == "RUNNING")
-	if enteringIdle || startingNewPrint {
+	if d.NozzleTempC != nil && isFiniteFloat(*d.NozzleTempC) {
+		s.NozzleTempC = *d.NozzleTempC
+	}
+	if d.NozzleTargetC != nil && isFiniteFloat(*d.NozzleTargetC) {
+		s.NozzleTargetC = *d.NozzleTargetC
+	}
+	if d.BedTempC != nil && isFiniteFloat(*d.BedTempC) {
+		s.BedTempC = *d.BedTempC
+	}
+	if d.BedTargetC != nil && isFiniteFloat(*d.BedTargetC) {
+		s.BedTargetC = *d.BedTargetC
+	}
+	if d.PrintSpeedLevel != nil {
+		s.PrintSpeedLevel = *d.PrintSpeedLevel
+	}
+	if s.PrintSpeedLevel < 0 {
+		s.PrintSpeedLevel = 0
+	}
+
+	// Entering or remaining IDLE clears and keeps all job/progress fields empty,
+	// ignoring any residual job/progress fields present in the delta.
+	if newState == "IDLE" {
+		s.GCodeState = "IDLE"
+		s.SubtaskName = ""
+		s.subtaskFromGCodeFile = false
+		s.LayerNum = 0
+		s.TotalLayerNum = 0
+		s.ProgressPct = 0
+		s.RemainingMin = 0
+		s.UpdatedAt = at.UTC()
+		return
+	}
+
+	startingNewPrint := (prevState != "PREPARE" && newState == "PREPARE") ||
+		((prevState == "" || prevState == "IDLE" || prevState == "FINISH" || prevState == "FAILED") && newState == "RUNNING")
+	if startingNewPrint {
 		s.LayerNum = 0
 		s.TotalLayerNum = 0
 		s.ProgressPct = 0
 		s.RemainingMin = 0
 		s.SubtaskName = ""
+		s.subtaskFromGCodeFile = false
 	}
 
-	isActive := s.GCodeState == "PREPARE" || s.GCodeState == "RUNNING" || s.GCodeState == "PAUSE"
-
-	// Resolve incoming subtask_name with gcode_file fallback when subtask_name is absent or empty.
-	var nextSubtask string
-	hasNextSubtask := false
-	clearSubtask := false
+	var sub, gf string
 	if d.SubtaskName != nil {
-		sub := strings.TrimSpace(*d.SubtaskName)
-		if sub != "" {
-			nextSubtask = sub
-			hasNextSubtask = true
-		} else if d.GCodeFile != nil && strings.TrimSpace(*d.GCodeFile) != "" {
-			if s.SubtaskName == "" || !isActive {
-				nextSubtask = strings.TrimSpace(*d.GCodeFile)
-				hasNextSubtask = true
-			}
-		} else if !isActive {
-			clearSubtask = true
-		}
-	} else if d.GCodeFile != nil {
-		if gf := strings.TrimSpace(*d.GCodeFile); gf != "" && s.SubtaskName == "" {
-			nextSubtask = gf
-			hasNextSubtask = true
-		}
+		sub = strings.TrimSpace(*d.SubtaskName)
+	}
+	if d.GCodeFile != nil {
+		gf = strings.TrimSpace(*d.GCodeFile)
 	}
 
-	if clearSubtask {
-		s.SubtaskName = ""
-	} else if hasNextSubtask {
-		if s.SubtaskName != "" && nextSubtask != s.SubtaskName {
-			s.LayerNum = 0
-			s.TotalLayerNum = 0
-			s.ProgressPct = 0
-			s.RemainingMin = 0
+	isTerminal := newState == "FINISH" || newState == "FAILED"
+	if isTerminal {
+		// On FINISH/FAILED, never overwrite an existing SubtaskName or zero final stats;
+		// only populate or fall back to gcode_file when SubtaskName is empty.
+		if s.SubtaskName == "" {
+			if sub != "" {
+				s.SubtaskName = sub
+				s.subtaskFromGCodeFile = false
+			} else if gf != "" {
+				s.SubtaskName = gf
+				s.subtaskFromGCodeFile = true
+			}
 		}
-		s.SubtaskName = nextSubtask
+	} else {
+		if sub != "" {
+			// Only reset job counters when replacing a prior explicit subtask_name
+			// with a different non-empty explicit subtask_name.
+			// Upgrading from a gcode_file fallback preserves active counters.
+			if s.SubtaskName != "" && !s.subtaskFromGCodeFile && sub != s.SubtaskName {
+				s.LayerNum = 0
+				s.TotalLayerNum = 0
+				s.ProgressPct = 0
+				s.RemainingMin = 0
+			}
+			s.SubtaskName = sub
+			s.subtaskFromGCodeFile = false
+		} else if gf != "" && s.SubtaskName == "" {
+			s.SubtaskName = gf
+			s.subtaskFromGCodeFile = true
+		}
 	}
 
 	if d.LayerNum != nil {
@@ -449,21 +630,6 @@ func (s *PrinterState) ApplyDelta(d PrinterDelta, at time.Time) {
 	}
 	if d.RemainingMin != nil {
 		s.RemainingMin = *d.RemainingMin
-	}
-	if d.NozzleTempC != nil {
-		s.NozzleTempC = *d.NozzleTempC
-	}
-	if d.NozzleTargetC != nil {
-		s.NozzleTargetC = *d.NozzleTargetC
-	}
-	if d.BedTempC != nil {
-		s.BedTempC = *d.BedTempC
-	}
-	if d.BedTargetC != nil {
-		s.BedTargetC = *d.BedTargetC
-	}
-	if d.PrintSpeedLevel != nil {
-		s.PrintSpeedLevel = *d.PrintSpeedLevel
 	}
 
 	if s.LayerNum < 0 {
@@ -482,6 +648,10 @@ func (s *PrinterState) ApplyDelta(d PrinterDelta, at time.Time) {
 	}
 
 	s.UpdatedAt = at.UTC()
+}
+
+func isFiniteFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
 // MediaMTXAuthRequest matches MediaMTX's authHTTPAddress JSON webhook payload.

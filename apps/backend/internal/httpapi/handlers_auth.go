@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"errors"
 	"math"
 	"net"
 	"net/http"
@@ -10,8 +11,13 @@ import (
 	"time"
 
 	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/auth"
+	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/store"
 	"github.com/worxbend/a1-mini-ext-camera/pkg/protocol"
 )
+
+// dummyArgon2PHCHash is a precomputed constant Argon2id PHC hash with identical parameters
+// (m=65536, t=3, p=2, 16-byte salt, 32-byte key) used to equalize login latency on unknown usernames.
+const dummyArgon2PHCHash = "$argon2id$v=19$m=65536,t=3,p=2$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
 func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration, msg string) {
 	secs := max(int(math.Ceil(retryAfter.Seconds())), 1)
@@ -33,6 +39,8 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, plain string, expiresAt
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+
 	clientIP := s.remoteIP(r)
 	if allowed, retry := s.loginRL.AllowWithRetry(clientIP); !allowed {
 		writeRateLimited(w, retry, "too many login attempts, please wait")
@@ -56,7 +64,18 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	user, err := s.deps.Store.GetUserByUsername(r.Context(), username)
-	if err != nil || !auth.VerifyPassword(req.Password, user.PasswordHash) {
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			probe := req.Password
+			if probe == "" {
+				probe = "equalize-argon2id-timing"
+			}
+			_ = auth.VerifyPassword(probe, dummyArgon2PHCHash)
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid username or password"})
+		return
+	}
+	if !auth.VerifyPassword(req.Password, user.PasswordHash) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid username or password"})
 		return
 	}
@@ -84,10 +103,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+
 	u := currentUser(r)
 	rlKey := u.ID + "|" + s.remoteIP(r)
 	if allowed, retry := s.passwordRL.AllowWithRetry(rlKey); !allowed {
 		writeRateLimited(w, retry, "too many password change attempts, please wait")
+		return
+	}
+	if allowed, retry := s.passwordAccountRL.AllowWithRetry("acct:" + u.ID); !allowed {
+		writeRateLimited(w, retry, "too many password change attempts for this account, please wait")
 		return
 	}
 
@@ -118,13 +143,16 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 
 	expiresAt := time.Now().UTC().Add(7 * 24 * time.Hour)
-	if err := s.deps.Store.CreateSession(r.Context(), newSessHash, u.ID, expiresAt); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to store rotated session"})
+	err = s.deps.Store.RotateUserPassword(r.Context(), u.ID, u.PasswordHash, newPasswordHash, newSessHash, expiresAt)
+	if errors.Is(err, store.ErrConflict) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "password was changed concurrently; please retry"})
 		return
 	}
-
-	if err := s.deps.Store.UpdateUserPassword(r.Context(), u.ID, newPasswordHash, newSessHash); err != nil {
-		_ = s.deps.Store.DeleteSession(r.Context(), newSessHash)
+	if errors.Is(err, store.ErrNotFound) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "user not found"})
+		return
+	}
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to update password"})
 		return
 	}
@@ -150,6 +178,8 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+
 	u := currentUser(r)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user": map[string]any{
@@ -172,6 +202,33 @@ func parseRemoteAddr(remoteAddr string) (netip.Addr, string) {
 	return addr.Unmap(), addr.Unmap().String()
 }
 
+func parseXFFToken(raw string) (netip.Addr, bool) {
+	token := strings.TrimSpace(raw)
+	if token == "" {
+		return netip.Addr{}, false
+	}
+	if addr, err := netip.ParseAddr(token); err == nil {
+		return addr.Unmap(), true
+	}
+	if strings.HasPrefix(token, "[") && strings.HasSuffix(token, "]") {
+		if addr, err := netip.ParseAddr(token[1 : len(token)-1]); err == nil {
+			return addr.Unmap(), true
+		}
+		return netip.Addr{}, false
+	}
+	host, port, err := net.SplitHostPort(token)
+	if err != nil || port == "" {
+		return netip.Addr{}, false
+	}
+	if _, err := strconv.Atoi(port); err != nil {
+		return netip.Addr{}, false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap(), true
+	}
+	return netip.Addr{}, false
+}
+
 func (s *Server) isTrustedProxyRequest(r *http.Request) bool {
 	peerAddr, _ := parseRemoteAddr(r.RemoteAddr)
 	return s.deps.Config.IsTrustedProxy(peerAddr)
@@ -183,27 +240,31 @@ func (s *Server) remoteIP(r *http.Request) string {
 		return peerStr
 	}
 
-	xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For"))
-	if xff == "" {
+	headers := r.Header.Values("X-Forwarded-For")
+	if len(headers) == 0 {
 		return peerStr
 	}
 
-	parts := strings.Split(xff, ",")
 	var leftmostValid string
-	for i := len(parts) - 1; i >= 0; i-- {
-		token := strings.TrimSpace(parts[i])
-		if token == "" {
-			continue
-		}
-		addr, err := netip.ParseAddr(token)
-		if err != nil {
-			// Stop trusting malformed XFF chain entries.
-			break
-		}
-		unmapped := addr.Unmap()
-		leftmostValid = unmapped.String()
-		if !s.deps.Config.IsTrustedProxy(unmapped) {
-			return unmapped.String()
+	for hIdx := len(headers) - 1; hIdx >= 0; hIdx-- {
+		parts := strings.Split(headers[hIdx], ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			token := strings.TrimSpace(parts[i])
+			if token == "" {
+				continue
+			}
+			addr, ok := parseXFFToken(token)
+			if !ok {
+				// Stop trusting malformed XFF chain entries.
+				if leftmostValid != "" {
+					return leftmostValid
+				}
+				return peerStr
+			}
+			leftmostValid = addr.String()
+			if !s.deps.Config.IsTrustedProxy(addr) {
+				return addr.String()
+			}
 		}
 	}
 	if leftmostValid != "" {

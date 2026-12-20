@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -368,5 +369,203 @@ func TestFireRuleAndConcurrentCooldownRace(t *testing.T) {
 
 	if firedCount.Load() != 1 || hits.Load() != 1 {
 		t.Fatalf("expected exactly 1 concurrent delivery, got fired=%d hits=%d", firedCount.Load(), hits.Load())
+	}
+}
+
+func TestAlertConcurrentSlowChannelIsolationAndAsyncShutdownDrain(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "concurrent.db"))
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	fastDone := make(chan time.Time, 2)
+	slowStarted := make(chan struct{}, 2)
+	var slowHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/slow":
+			select {
+			case slowStarted <- struct{}{}:
+			default:
+			}
+			time.Sleep(150 * time.Millisecond)
+			slowHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		case "/fast":
+			fastDone <- time.Now()
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	slowCfg, _ := json.Marshal(WebhookConfig{URL: srv.URL + "/slow"})
+	fastCfg, _ := json.Marshal(WebhookConfig{URL: srv.URL + "/fast"})
+	_, _ = st.CreateAlertChannel(ctx, store.AlertChannel{Kind: "webhook", Name: "Slow", ConfigJSON: string(slowCfg), Enabled: true})
+	_, _ = st.CreateAlertChannel(ctx, store.AlertChannel{Kind: "webhook", Name: "Fast", ConfigJSON: string(fastCfg), Enabled: true})
+
+	eng := NewEngine(st, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	eng.SetHTTPClient(srv.Client())
+
+	// 1. Concurrent Fire: fast channel completes well before slow channel finishes.
+	start := time.Now()
+	fired, err := eng.Fire(ctx, "", "print_failed", "iso:1", "msg", 0)
+	if err != nil || !fired {
+		t.Fatalf("Fire: fired=%v err=%v", fired, err)
+	}
+	fastAt := <-fastDone
+	if fastAt.Sub(start) >= 120*time.Millisecond {
+		t.Fatalf("fast channel waited for slow channel: %s", fastAt.Sub(start))
+	}
+
+	// 2. FireRuleAsync returns immediately (before slow webhook finishes), and Shutdown drains it cleanly.
+	asyncStart := time.Now()
+	fired, err = eng.FireRuleAsync(ctx, "", protocol.AlertRulePrintFailed, "async:1", "async msg")
+	if err != nil || !fired {
+		t.Fatalf("FireRuleAsync: fired=%v err=%v", fired, err)
+	}
+	if elapsed := time.Since(asyncStart); elapsed >= 100*time.Millisecond {
+		t.Fatalf("FireRuleAsync blocked on slow webhook (%s)", elapsed)
+	}
+
+	shutCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := eng.Shutdown(shutCtx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if slowHits.Load() != 2 {
+		t.Fatalf("expected Shutdown to drain async slow delivery (slowHits=%d, want 2)", slowHits.Load())
+	}
+}
+
+func TestAlertSSRFExpandedCIDRsAndRedirectBlocking(t *testing.T) {
+	t.Parallel()
+
+	blocked := []string{
+		"0.0.0.1",
+		"100.64.0.1",
+		"100.127.255.254",
+		"192.0.0.1",
+		"192.0.2.10",
+		"198.18.0.1",
+		"198.19.255.1",
+		"198.51.100.5",
+		"203.0.113.9",
+		"240.0.0.1",
+		"255.255.255.255",
+		"100::1",
+		"64:ff9b::1.2.3.4",
+		"64:ff9b:1::1",
+		"2001:db8::1",
+	}
+	for _, ipStr := range blocked {
+		addr := netip.MustParseAddr(ipStr)
+		if !isBlockedIP(addr) {
+			t.Errorf("expected %s to be blocked by isBlockedIP", ipStr)
+		}
+	}
+	for _, allowedStr := range []string{"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"} {
+		addr := netip.MustParseAddr(allowedStr)
+		if isBlockedIP(addr) {
+			t.Errorf("expected public IP %s NOT to be blocked", allowedStr)
+		}
+	}
+
+	// Verify 302 redirect is blocked by the HTTP client's CheckRedirect policy.
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "redir.db"))
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var targetHit atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/target", http.StatusFound)
+			return
+		}
+		targetHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfgJSON, _ := json.Marshal(WebhookConfig{URL: srv.URL + "/start"})
+	ch, err := st.CreateAlertChannel(ctx, store.AlertChannel{
+		Kind: "webhook", Name: "Redirector", ConfigJSON: string(cfgJSON), Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateAlertChannel: %v", err)
+	}
+
+	eng := NewEngine(st, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	// Use srv.Client transport (allowing loopback test server) while keeping Engine's CheckRedirect policy.
+	client := srv.Client()
+	client.CheckRedirect = newSSRFSafeHTTPClient().CheckRedirect
+	eng.SetHTTPClient(client)
+
+	if err := eng.SendTest(ctx, ch.ID); err == nil || !strings.Contains(err.Error(), "redirect") {
+		t.Fatalf("expected 302 redirect to be rejected, got %v", err)
+	}
+	if targetHit.Load() {
+		t.Fatal("redirect target should never have been requested")
+	}
+}
+
+func TestAlertSecuritySanitizationNormalizationAndClearSecret(t *testing.T) {
+	t.Parallel()
+
+	// Reject URLs containing userinfo credentials.
+	if _, err := NormalizeAndValidateChannelConfig("webhook", `{"url":"https://user:pass@hooks.example.com/a1"}`); err == nil {
+		t.Fatal("expected webhook url with userinfo to fail")
+	}
+	if _, err := NormalizeAndValidateChannelConfig("discord", `{"webhook_url":"https://u:p@discord.com/api/webhooks/1/2"}`); err == nil {
+		t.Fatal("expected discord url with userinfo to fail")
+	}
+	if _, err := NormalizeAndValidateChannelConfig("telegram", `{"bot_token":"123:abc","chat_id":"1","api_base_url":"https://u:p@api.telegram.org"}`); err == nil {
+		t.Fatal("expected telegram api_base_url with userinfo to fail")
+	}
+
+	// Strict Telegram bot_token allowlist rejects '%' and '.'.
+	for _, badTok := range []string{"123:abc%2fdef", "123:abc.def", "123:abc+def"} {
+		if err := ValidateChannelConfig("telegram", `{"bot_token":"`+badTok+`","chat_id":"1"}`); err == nil {
+			t.Fatalf("expected bot_token %q to be rejected", badTok)
+		}
+	}
+
+	// RedactChannelConfig strips userinfo, path, and query from Telegram api_base_url.
+	sum := RedactChannelConfig("telegram", `{"bot_token":"123:abc","chat_id":"42","api_base_url":"https://user:secret@tg.example.com:8443/proxy/secret?token=abc"}`)
+	if sum.APIBaseURL != "https://tg.example.com:8443" {
+		t.Fatalf("APIBaseURL=%q, want %q", sum.APIBaseURL, "https://tg.example.com:8443")
+	}
+
+	// NormalizeAndValidateChannelConfig trims whitespace-padded URLs and chat_ids.
+	normWH, err := NormalizeAndValidateChannelConfig("webhook", `{"url":"  https://hooks.example.com/a1  ","secret":"s1","extra":"ignored"}`)
+	if err != nil {
+		t.Fatalf("NormalizeAndValidateChannelConfig webhook: %v", err)
+	}
+	var wh WebhookConfig
+	_ = json.Unmarshal([]byte(normWH), &wh)
+	if wh.URL != "https://hooks.example.com/a1" || wh.Secret != "s1" {
+		t.Fatalf("unexpected normalized webhook: %+v", wh)
+	}
+
+	// MergeChannelConfig supports clear_secret=true to remove WebhookConfig.Secret.
+	cleared, err := MergeChannelConfig("webhook", normWH, json.RawMessage(`{"clear_secret":true}`))
+	if err != nil {
+		t.Fatalf("MergeChannelConfig clear_secret: %v", err)
+	}
+	var whCleared WebhookConfig
+	_ = json.Unmarshal([]byte(cleared), &whCleared)
+	if whCleared.Secret != "" || whCleared.URL != "https://hooks.example.com/a1" {
+		t.Fatalf("expected secret cleared and url preserved, got %+v", whCleared)
+	}
+	if RedactChannelConfig("webhook", cleared).HasSecret {
+		t.Fatal("expected HasSecret=false after clear_secret")
 	}
 }

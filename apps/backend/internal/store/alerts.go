@@ -270,6 +270,15 @@ func (s *Store) ListAlertEvents(ctx context.Context, limit int) ([]AlertEvent, e
 	return out, rows.Err()
 }
 
+// PruneAlertEvents deletes alert_events older than olderThan and returns the number of removed rows.
+func (s *Store) PruneAlertEvents(ctx context.Context, olderThan time.Time) (int64, error) {
+	res, err := s.writer.ExecContext(ctx, `DELETE FROM alert_events WHERE created_at < ?`, formatTime(olderThan))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 func scanAlertChannel(r rowScanner) (AlertChannel, error) {
 	var ch AlertChannel
 	var en int

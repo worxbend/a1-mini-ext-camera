@@ -52,7 +52,7 @@ jobs:
       - name: Install golangci-lint v2
         uses: golangci/golangci-lint-action@v7
         with:
-          version: v2
+          version: v2.11.4
           install-mode: binary
           only-new-issues: false
           working-directory: pkg/protocol

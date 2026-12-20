@@ -7,7 +7,14 @@ import {
   type PlayerStats,
   type StreamPlayerHandle,
 } from "../lib/player";
-import type { Camera } from "../types/protocol";
+import {
+  controlsDisplayRotationDeg,
+  type Camera,
+  type StartTimelapseRequest,
+  type TimelapseTriggerMode,
+} from "../types/protocol";
+
+const DEFAULT_ASPECT_SCALE = 9 / 16;
 
 function formatUptime(sec: number): string {
   const h = Math.floor(sec / 3600);
@@ -48,8 +55,14 @@ export function VideoViewport(props: {
   const [busySnap, setBusySnap] = createSignal(false);
   const [busyRec, setBusyRec] = createSignal(false);
   const [busyTimelapse, setBusyTimelapse] = createSignal(false);
+  const [showTimelapseBar, setShowTimelapseBar] = createSignal(false);
+  const [tlTitle, setTlTitle] = createSignal("");
+  const [tlTrigger, setTlTrigger] = createSignal<TimelapseTriggerMode>("interval");
+  const [tlInterval, setTlInterval] = createSignal(30);
+  const [tlFps, setTlFps] = createSignal(24);
   const [reconnectSeq, setReconnectSeq] = createSignal(0);
   const [isFullscreen, setIsFullscreen] = createSignal(false);
+  const [videoAspectScale, setVideoAspectScale] = createSignal(DEFAULT_ASPECT_SCALE);
 
   let videoEl: HTMLVideoElement | undefined;
   let containerEl: HTMLDivElement | undefined;
@@ -70,10 +83,12 @@ export function VideoViewport(props: {
         setTransport("connecting");
         setTransportErr(null);
         setStats(null);
+        setVideoAspectScale(DEFAULT_ASPECT_SCALE);
         return;
       }
 
       const id = untrack(() => camId());
+      const initialStoreStatus = untrack(() => props.camera.runtime.stream_status);
       let stopped = false;
       let viewerId = "";
       let renewTimer: number | null = null;
@@ -82,6 +97,7 @@ export function VideoViewport(props: {
       setTransport("connecting");
       setTransportErr(null);
       setStats(null);
+      setVideoAspectScale(DEFAULT_ASPECT_SCALE);
 
       const startWatch = async () => {
         try {
@@ -91,13 +107,17 @@ export function VideoViewport(props: {
             return;
           }
           viewerId = res.viewer_id;
+          const seededStatus = res.runtime?.stream_status;
 
           if (videoEl) {
             handle = attachStreamPlayer(videoEl, {
               whepUrl: res.whep_url,
               hlsUrl: res.hls_url,
               token: res.playback_token,
-              getStreamStatus: () => untrack(() => props.camera.runtime.stream_status),
+              getStreamStatus: () => {
+                const liveStatus = untrack(() => props.camera.runtime.stream_status);
+                return liveStatus !== initialStoreStatus ? liveStatus : (seededStatus ?? liveStatus);
+              },
               onTransport: (t, detail) => {
                 setTransport(t);
                 setTransportErr(detail ?? null);
@@ -154,11 +174,54 @@ export function VideoViewport(props: {
     },
   );
 
+  // Close the manual timelapse bar if a timelapse becomes active externally
+  createEffect(
+    () => Boolean(activeTimelapse()),
+    (isActive) => {
+      if (isActive) {
+        setShowTimelapseBar(false);
+      }
+    },
+  );
+
+  const displayRotation = createMemo(() => controlsDisplayRotationDeg(props.camera.controls.rotation_deg));
+
   const displayRotateClass = () => {
-    const deg = props.camera.controls.rotation_deg;
+    const deg = displayRotation();
     if (deg === 90) return "rotate-90";
     if (deg === 270) return "-rotate-90";
     return "";
+  };
+
+  const displayRotateStyle = () => {
+    const deg = displayRotation();
+    if (deg === 90 || deg === 270) {
+      return { transform: `scale(${videoAspectScale().toFixed(4)})` };
+    }
+    return undefined;
+  };
+
+  const updateVideoAspect = (el: HTMLVideoElement) => {
+    if (el.videoWidth > 0 && el.videoHeight > 0) {
+      setVideoAspectScale(Math.min(1, el.videoHeight / el.videoWidth));
+    }
+  };
+
+  const defaultManualTriggerMode = (): TimelapseTriggerMode => {
+    const state = props.camera.runtime.printer?.gcode_state;
+    if (state === "RUNNING" || state === "PREPARE" || state === "PAUSE") {
+      return "both";
+    }
+    return "interval";
+  };
+
+  const openTimelapseBar = () => {
+    if (!props.camera.runtime.online || activeTimelapse()) return;
+    setTlTitle("");
+    setTlTrigger(defaultManualTriggerMode());
+    setTlInterval(props.camera.timelapse_config.interval_sec || 30);
+    setTlFps(props.camera.timelapse_config.output_fps || 24);
+    setShowTimelapseBar(true);
   };
 
   const handleSnapshot = async () => {
@@ -192,29 +255,44 @@ export function VideoViewport(props: {
     }
   };
 
-  const handleToggleTimelapse = async () => {
-    if (busyTimelapse()) return;
-    const active = activeTimelapse();
-    if (!active && !props.camera.runtime.online) return;
+  const handleStartTimelapse = async (e: SubmitEvent) => {
+    e.preventDefault();
+    if (busyTimelapse() || !props.camera.runtime.online || activeTimelapse()) return;
     setBusyTimelapse(true);
     try {
-      if (active) {
-        const res = await api.stopTimelapse(props.camera.id, { discard: false });
-        props.onToast(
-          res.item
-            ? `Timelapse assembled (${res.item.title})`
-            : "Timelapse stopped and assembling in background",
-        );
+      const payload: StartTimelapseRequest = {
+        trigger_mode: tlTrigger(),
+        interval_sec: Math.min(3600, Math.max(5, Math.round(tlInterval() || 30))),
+        output_fps: Math.min(60, Math.max(10, Math.round(tlFps() || 24))),
+      };
+      const title = tlTitle().trim();
+      if (title) {
+        payload.title = title;
+      }
+      await api.startTimelapse(props.camera.id, payload);
+      setShowTimelapseBar(false);
+      props.onToast("Manual timelapse started");
+    } catch (err) {
+      props.onToast(err instanceof Error ? err.message : "Failed to start timelapse");
+    } finally {
+      setBusyTimelapse(false);
+    }
+  };
+
+  const handleStopTimelapse = async (discard: boolean) => {
+    if (busyTimelapse() || !activeTimelapse()) return;
+    setBusyTimelapse(true);
+    try {
+      const res = await api.stopTimelapse(props.camera.id, { discard });
+      if (discard) {
+        props.onToast("Timelapse discarded");
+      } else if (res.item) {
+        props.onToast(`Timelapse assembled (${res.item.title})`);
       } else {
-        await api.startTimelapse(props.camera.id, {
-          trigger_mode: props.camera.timelapse_config.trigger_mode || "interval",
-          interval_sec: props.camera.timelapse_config.interval_sec,
-          output_fps: props.camera.timelapse_config.output_fps,
-        });
-        props.onToast("Manual timelapse started");
+        props.onToast("Timelapse stopped — fewer than 2 frames captured, discarded");
       }
     } catch (err) {
-      props.onToast(err instanceof Error ? err.message : "Timelapse action failed");
+      props.onToast(err instanceof Error ? err.message : "Timelapse stop failed");
     } finally {
       setBusyTimelapse(false);
     }
@@ -238,7 +316,10 @@ export function VideoViewport(props: {
 
   const handleFullscreen = async () => {
     try {
-      if (document.fullscreenElement) {
+      const fsEl = document.fullscreenElement;
+      if (fsEl && (fsEl === containerEl || fsEl === videoEl)) {
+        await document.exitFullscreen();
+      } else if (fsEl) {
         await document.exitFullscreen();
       } else if (containerEl && typeof containerEl.requestFullscreen === "function") {
         await containerEl.requestFullscreen();
@@ -267,13 +348,19 @@ export function VideoViewport(props: {
 
   onSettled(() => {
     const onFullscreenChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      const fsEl = document.fullscreenElement;
+      setIsFullscreen(Boolean(fsEl && (fsEl === containerEl || fsEl === videoEl)));
     };
     document.addEventListener("fullscreenchange", onFullscreenChange);
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (props.compact) return;
+      if (e.key === "Escape" && showTimelapseBar()) {
+        setShowTimelapseBar(false);
+        return;
+      }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
       if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
 
       const key = e.key.toLowerCase();
@@ -308,6 +395,14 @@ export function VideoViewport(props: {
   const diagText = createMemo(() => {
     const s = stats();
     return s ? formatDiagnostics(s) : null;
+  });
+
+  const inlineStreamError = createMemo(() => {
+    if (!props.camera.runtime.online) return null;
+    const runtimeErr = props.camera.runtime.stream_error?.trim();
+    if (runtimeErr) return runtimeErr;
+    if (props.camera.runtime.stream_status === "error") return "Camera stream encountered an error";
+    return transportErr();
   });
 
   return (
@@ -402,22 +497,40 @@ export function VideoViewport(props: {
             >
               {props.camera.runtime.recording ? "Stop Rec" : "Record Clip"}
             </button>
-            <button
-              type="button"
-              onClick={handleToggleTimelapse}
-              disabled={busyTimelapse() || (!activeTimelapse() && !props.camera.runtime.online)}
-              class={`rounded-lg border px-2.5 py-1 text-xs transition disabled:opacity-40 ${
-                activeTimelapse()
-                  ? "border-indigo-500 bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30"
-                  : "border-zinc-700 bg-zinc-800 text-zinc-200 hover:bg-zinc-700"
-              }`}
+            <Show
+              when={activeTimelapse()}
+              fallback={
+                <button
+                  type="button"
+                  onClick={() => (showTimelapseBar() ? setShowTimelapseBar(false) : openTimelapseBar())}
+                  disabled={busyTimelapse() || !props.camera.runtime.online}
+                  class={`rounded-lg border px-2.5 py-1 text-xs transition disabled:opacity-40 ${
+                    showTimelapseBar()
+                      ? "border-indigo-500 bg-indigo-500/20 text-indigo-200"
+                      : "border-zinc-700 bg-zinc-800 text-zinc-200 hover:bg-zinc-700"
+                  }`}
+                >
+                  Start Timelapse
+                </button>
+              }
             >
-              {busyTimelapse()
-                ? "Working..."
-                : activeTimelapse()
-                  ? "Stop & Assemble"
-                  : "Start Timelapse"}
-            </button>
+              <button
+                type="button"
+                onClick={() => void handleStopTimelapse(false)}
+                disabled={busyTimelapse()}
+                class="rounded-lg border border-indigo-500 bg-indigo-500/20 px-2.5 py-1 text-xs text-indigo-200 hover:bg-indigo-500/30 disabled:opacity-40"
+              >
+                {busyTimelapse() ? "Working..." : "Stop & Assemble"}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleStopTimelapse(true)}
+                disabled={busyTimelapse()}
+                class="rounded-lg border border-rose-800/70 bg-rose-950/50 px-2.5 py-1 text-xs text-rose-200 hover:bg-rose-950 disabled:opacity-40"
+              >
+                Discard
+              </button>
+            </Show>
             <button
               type="button"
               onClick={handleToggleMode}
@@ -474,8 +587,89 @@ export function VideoViewport(props: {
         </div>
       </div>
 
+      <Show when={!props.compact && showTimelapseBar() && !activeTimelapse()}>
+        <form
+          data-testid="manual-timelapse-bar"
+          onSubmit={handleStartTimelapse}
+          class="flex flex-wrap items-end gap-2.5 border-b border-zinc-800 bg-zinc-950/80 px-4 py-2.5 text-xs"
+        >
+          <div class="min-w-[160px] flex-1">
+            <label class="block text-[11px] text-zinc-400" for="manual-tl-title">
+              Title (optional)
+            </label>
+            <input
+              id="manual-tl-title"
+              type="text"
+              placeholder="e.g. Benchy manual capture"
+              value={tlTitle()}
+              onInput={(e) => setTlTitle(e.currentTarget.value)}
+              class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+            />
+          </div>
+          <div>
+            <label class="block text-[11px] text-zinc-400" for="manual-tl-trigger">
+              Trigger
+            </label>
+            <select
+              id="manual-tl-trigger"
+              value={tlTrigger()}
+              onChange={(e) => setTlTrigger(e.currentTarget.value as TimelapseTriggerMode)}
+              class="mt-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100"
+            >
+              <option value="interval">Interval</option>
+              <option value="both">Both (Layer + Interval)</option>
+              <option value="layer">Layer Only</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-[11px] text-zinc-400" for="manual-tl-interval">
+              Interval (s)
+            </label>
+            <input
+              id="manual-tl-interval"
+              type="number"
+              min="5"
+              max="3600"
+              value={tlInterval()}
+              onInput={(e) => setTlInterval(Number(e.currentTarget.value))}
+              class="mt-1 w-20 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1.5 font-mono text-xs text-zinc-100"
+            />
+          </div>
+          <div>
+            <label class="block text-[11px] text-zinc-400" for="manual-tl-fps">
+              Output FPS
+            </label>
+            <input
+              id="manual-tl-fps"
+              type="number"
+              min="10"
+              max="60"
+              value={tlFps()}
+              onInput={(e) => setTlFps(Number(e.currentTarget.value))}
+              class="mt-1 w-20 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1.5 font-mono text-xs text-zinc-100"
+            />
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="submit"
+              disabled={busyTimelapse()}
+              class="rounded-lg bg-indigo-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-400 disabled:opacity-50"
+            >
+              {busyTimelapse() ? "Starting..." : "Start"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowTimelapseBar(false)}
+              class="rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-700"
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      </Show>
+
       <div
-        class={`relative aspect-video w-full overflow-hidden bg-black ${props.compact && props.onFocus ? "cursor-pointer" : ""}`}
+        class={`relative flex aspect-video w-full items-center justify-center overflow-hidden bg-black ${props.compact && props.onFocus ? "cursor-pointer" : ""}`}
         onClick={() => {
           if (props.compact && props.onFocus) props.onFocus();
         }}
@@ -485,6 +679,9 @@ export function VideoViewport(props: {
           autoplay
           muted
           playsinline
+          onLoadedMetadata={(e) => updateVideoAspect(e.currentTarget)}
+          onResize={(e) => updateVideoAspect(e.currentTarget)}
+          style={displayRotateStyle()}
           class={`h-full w-full object-contain transition-transform ${displayRotateClass()}`}
         />
 
@@ -499,7 +696,7 @@ export function VideoViewport(props: {
           </div>
         </Show>
 
-        <Show when={props.camera.runtime.online && transport() === "connecting"}>
+        <Show when={props.camera.runtime.online && transport() === "connecting" && !inlineStreamError()}>
           <div class="pointer-events-none absolute inset-0 flex items-center justify-center bg-zinc-950/40">
             <span class="rounded-full border border-zinc-700 bg-zinc-900/90 px-4 py-1.5 text-xs text-zinc-200">
               Waking Pi Zero 2 W hardware H.264 stream...
@@ -507,10 +704,23 @@ export function VideoViewport(props: {
           </div>
         </Show>
 
-        <Show when={transportErr()}>
+        <Show when={inlineStreamError()}>
           {(err) => (
-            <div class="absolute bottom-3 right-3 rounded-lg border border-amber-700/60 bg-amber-950/80 px-3 py-1.5 text-xs text-amber-200">
-              {err()}
+            <div
+              data-testid="stream-error"
+              class="absolute bottom-3 right-3 z-10 flex items-center gap-2 rounded-lg border border-amber-700/60 bg-amber-950/90 px-3 py-1.5 text-xs text-amber-200 shadow-lg"
+            >
+              <span class="max-w-xs truncate">{err()}</span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleReconnect();
+                }}
+                class="shrink-0 rounded-md border border-amber-500/60 bg-amber-500/20 px-2 py-0.5 font-medium text-amber-100 hover:bg-amber-500/35"
+              >
+                Retry
+              </button>
             </div>
           )}
         </Show>

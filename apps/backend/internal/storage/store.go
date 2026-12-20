@@ -63,14 +63,25 @@ type MediaStore interface {
 	List(ctx context.Context, prefix string) ([]ObjectMeta, error)
 }
 
+func validateCameraSlug(cameraSlug string) (string, error) {
+	slug := strings.TrimSpace(cameraSlug)
+	if slug == "" || slug == "." || slug == ".." ||
+		strings.Contains(slug, "..") ||
+		strings.Contains(slug, "/") ||
+		strings.Contains(slug, `\`) {
+		return "", fmt.Errorf("invalid camera slug %q", cameraSlug)
+	}
+	return slug, nil
+}
+
 // BuildObjectKey formats a canonical key:
 // [prefix/]cameras/<cameraSlug>/<kind>/<YYYY>/<MM>/<filename>
 func BuildObjectKey(prefix, cameraSlug string, kind MediaKind, ts time.Time, filename string) (string, error) {
-	slug := strings.Trim(strings.TrimSpace(cameraSlug), "/")
-	name := path.Base(strings.TrimSpace(filename))
-	if slug == "" || strings.Contains(slug, "..") || strings.Contains(slug, "/") {
-		return "", fmt.Errorf("invalid camera slug %q", cameraSlug)
+	slug, err := validateCameraSlug(cameraSlug)
+	if err != nil {
+		return "", err
 	}
+	name := path.Base(strings.TrimSpace(filename))
 	if name == "" || name == "." || name == "/" {
 		return "", fmt.Errorf("invalid filename %q", filename)
 	}
@@ -100,14 +111,14 @@ func BuildBackupPrefix(prefix string) string {
 
 // BuildCameraPrefix formats the prefix under which a camera's media objects are stored:
 // [prefix/]cameras/<cameraSlug>/
-func BuildCameraPrefix(prefix, cameraSlug string) string {
-	slug := strings.Trim(strings.TrimSpace(cameraSlug), "/")
-	parts := []string{"cameras"}
-	if slug != "" {
-		parts = append(parts, slug)
+func BuildCameraPrefix(prefix, cameraSlug string) (string, error) {
+	slug, err := validateCameraSlug(cameraSlug)
+	if err != nil {
+		return "", err
 	}
+	parts := []string{"cameras", slug}
 	if p := strings.Trim(strings.TrimSpace(prefix), "/"); p != "" {
 		parts = append([]string{p}, parts...)
 	}
-	return path.Join(parts...) + "/"
+	return path.Join(parts...) + "/", nil
 }

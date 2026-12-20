@@ -8,7 +8,11 @@ default:
 # Run all verification gates across Go, WebUI, OCI Compose, and Pi scripts
 check: vet-go test-go build-arm64 check-web compose-check check-pi
     @if command -v golangci-lint >/dev/null 2>&1; then \
-        just lint-go; \
+        if golangci-lint version 2>/dev/null | grep -Eq 'version v?2\.'; then \
+            just lint-go; \
+        else \
+            echo "note: golangci-lint v1 detected; upgrade to v2 (e.g. v2.11.4) to run lint-go (https://golangci-lint.run/docs/welcome/install/local/)"; \
+        fi; \
     else \
         echo "note: golangci-lint not found; install v2 to run lint-go (https://golangci-lint.run/docs/welcome/install/local/)"; \
     fi

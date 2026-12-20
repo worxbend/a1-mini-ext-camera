@@ -188,11 +188,58 @@ func TestStartStreamCommandValidateAndSRTStreamID(t *testing.T) {
 	}
 
 	// Invalid SRTAddress forms
-	for _, badAddr := range []string{"", "cam.example.com", ":8890", "cam.example.com:0", "cam.example.com:65536", "cam.example.com:abc"} {
+	for _, badAddr := range []string{
+		"",
+		"cam.example.com",
+		":8890",
+		"cam.example.com:0",
+		"cam.example.com:65536",
+		"cam.example.com:abc",
+		" cam.example.com:8890",
+		"cam.example.com:8890 ",
+		"cam.example.com:+8890",
+		"cam.example.com:08890",
+		"cam.example.com:-8890",
+		"cam.example.com?passphrase=evil:8890",
+		"cam.example.com/path:8890",
+		"cam.example.com#frag:8890",
+		"user@cam.example.com:8890",
+		"cam%20example.com:8890",
+		"cam\texample.com:8890",
+		"cam\nexample.com:8890",
+		".cam.example.com:8890",
+		"cam..example.com:8890",
+		"cam.example.com.:8890",
+		"[fe80::1%eth0]:8890",
+	} {
 		c := valid
 		c.SRTAddress = badAddr
 		if err := c.Validate(); err == nil {
 			t.Fatalf("expected srt_address %q to fail", badAddr)
+		}
+	}
+
+	// Valid IPv4 and IPv6 SRT addresses
+	for _, goodAddr := range []string{"192.0.2.10:8890", "[2001:db8::1]:8890", "cam-01.example.com:8890"} {
+		c := valid
+		c.SRTAddress = goodAddr
+		if err := c.Validate(); err != nil {
+			t.Fatalf("expected srt_address %q to pass, got %v", goodAddr, err)
+		}
+	}
+
+	// Control characters in SRTPassphrase rejected even when length is in 10..79.
+	for _, badPass := range []string{
+		"012345678\n9",
+		"012345678\r9",
+		"012345678\x009",
+		"012345678\x1f9",
+		"012345678\x7f9",
+	} {
+		c := valid
+		c.SRTPassphrase = badPass
+		if err := c.Validate(); err == nil {
+			t.Fatalf("expected srt_passphrase %q with control char to fail", badPass)
 		}
 	}
 
@@ -236,6 +283,84 @@ func TestStartStreamCommandValidateAndSRTStreamID(t *testing.T) {
 	tooLong.PublishToken = strings.Repeat("t", 513-baseLen)
 	if _, err := tooLong.FormatSRTStreamID(); err == nil {
 		t.Fatal("expected 513-byte streamid to be rejected")
+	}
+}
+
+func TestCommandAndEnumValidators(t *testing.T) {
+	t.Parallel()
+
+	// StreamMode
+	for _, m := range []StreamMode{StreamModeOnDemand, StreamModeAlwaysOn} {
+		if err := m.Validate(); err != nil {
+			t.Fatalf("StreamMode(%q) should be valid: %v", m, err)
+		}
+	}
+	if err := StreamMode("invalid").Validate(); err == nil {
+		t.Fatal("expected invalid StreamMode rejected")
+	}
+
+	// AWBMode & TimelapseTriggerMode
+	for _, awb := range []AWBMode{AWBModeAuto, AWBModeTungsten, AWBModeFluorescent, AWBModeIndoor, AWBModeDaylight, AWBModeCloudy} {
+		if err := awb.Validate(); err != nil {
+			t.Fatalf("AWBMode(%q) should be valid: %v", awb, err)
+		}
+	}
+	if err := AWBMode("sepia").Validate(); err == nil {
+		t.Fatal("expected invalid AWBMode rejected")
+	}
+	for _, tm := range []TimelapseTriggerMode{TimelapseTriggerLayer, TimelapseTriggerInterval, TimelapseTriggerBoth} {
+		if err := tm.Validate(); err != nil {
+			t.Fatalf("TimelapseTriggerMode(%q) should be valid: %v", tm, err)
+		}
+	}
+	if err := TimelapseTriggerMode("manual").Validate(); err == nil {
+		t.Fatal("expected invalid TimelapseTriggerMode rejected")
+	}
+
+	// UpdateControlsCommand
+	p, _ := PresetProfile("720p24")
+	if err := (UpdateControlsCommand{Profile: p, Controls: CameraControls{RotationDeg: 90, AWB: string(AWBModeAuto)}}).Validate(); err != nil {
+		t.Fatalf("expected valid UpdateControlsCommand, got %v", err)
+	}
+	if err := (UpdateControlsCommand{Profile: StreamProfile{}, Controls: CameraControls{}}).Validate(); err == nil {
+		t.Fatal("expected invalid profile in UpdateControlsCommand rejected")
+	}
+	if err := (UpdateControlsCommand{Profile: p, Controls: CameraControls{RotationDeg: 45}}).Validate(); err == nil {
+		t.Fatal("expected invalid controls in UpdateControlsCommand rejected")
+	}
+
+	// CaptureFrameCommand
+	validCap := CaptureFrameCommand{
+		Reason:      FrameCaptureReasonSnapshot,
+		PrintJobID:  "job-1",
+		LayerNum:    12,
+		Controls:    CameraControls{RotationDeg: 180, AWB: string(AWBModeDaylight)},
+		UploadToken: "tok_abc123",
+	}
+	if err := validCap.Validate(); err != nil {
+		t.Fatalf("expected valid CaptureFrameCommand, got %v", err)
+	}
+	validTL := validCap
+	validTL.Reason = FrameCaptureReasonTimelapse
+	if err := validTL.Validate(); err != nil {
+		t.Fatalf("expected valid timelapse CaptureFrameCommand, got %v", err)
+	}
+
+	badCaps := []CaptureFrameCommand{
+		{Reason: "unknown", UploadToken: "tok"},
+		{Reason: FrameCaptureReasonSnapshot, UploadToken: ""},
+		{Reason: FrameCaptureReasonSnapshot, UploadToken: " tok"},
+		{Reason: FrameCaptureReasonSnapshot, UploadToken: "tok\n1"},
+		{Reason: FrameCaptureReasonSnapshot, UploadToken: "tok\x7f1"},
+		{Reason: FrameCaptureReasonSnapshot, UploadToken: "tok 1"},
+		{Reason: FrameCaptureReasonSnapshot, UploadToken: "tok", PrintJobID: "job\x00bad"},
+		{Reason: FrameCaptureReasonSnapshot, UploadToken: "tok", LayerNum: -1},
+		{Reason: FrameCaptureReasonSnapshot, UploadToken: "tok", Controls: CameraControls{RotationDeg: 45}},
+	}
+	for _, bc := range badCaps {
+		if err := bc.Validate(); err == nil {
+			t.Fatalf("expected CaptureFrameCommand %+v to fail validation", bc)
+		}
 	}
 }
 
@@ -337,25 +462,35 @@ func TestPrinterStateApplyDeltaSemantics(t *testing.T) {
 		}
 	})
 
-	t.Run("subtask change resets layer/progress and gcode_file acts as fallback", func(t *testing.T) {
+	t.Run("gcode_file fallback upgrade preserves counters while explicit subtask replacement resets counters", func(t *testing.T) {
 		var state PrinterState
 		state.ApplyDelta(PrinterDelta{
-			GCodeState: strPtr("RUNNING"),
-			GCodeFile:  strPtr("plate_1.gcode"),
-			LayerNum:   intPtr(15),
-			ProgressPct: intPtr(50),
+			GCodeState:    strPtr("RUNNING"),
+			GCodeFile:     strPtr("plate_1.gcode"),
+			LayerNum:      intPtr(15),
+			TotalLayerNum: intPtr(100),
+			ProgressPct:   intPtr(50),
+			RemainingMin:  intPtr(20),
 		}, t0)
 		if state.SubtaskName != "plate_1.gcode" {
 			t.Fatalf("expected gcode_file fallback, got %q", state.SubtaskName)
 		}
 
-		// Changing SubtaskName to a different non-empty value resets counters before applying new delta values.
+		// Upgrading from gcode_file fallback to an explicit subtask_name must NOT wipe counters.
+		state.ApplyDelta(PrinterDelta{
+			SubtaskName: strPtr("Benchy.3mf"),
+		}, t0.Add(time.Second))
+		if state.SubtaskName != "Benchy.3mf" || state.LayerNum != 15 || state.TotalLayerNum != 100 || state.ProgressPct != 50 || state.RemainingMin != 20 {
+			t.Fatalf("gcode_file -> explicit subtask_name upgrade wiped counters: %+v", state)
+		}
+
+		// Replacing an explicit subtask_name with a different explicit subtask_name resets counters before applying delta.
 		state.ApplyDelta(PrinterDelta{
 			SubtaskName: strPtr("NewModel.3mf"),
 			LayerNum:    intPtr(1),
-		}, t0.Add(time.Second))
-		if state.SubtaskName != "NewModel.3mf" || state.LayerNum != 1 || state.ProgressPct != 0 || state.TotalLayerNum != 0 {
-			t.Fatalf("subtask change did not reset stale progress: %+v", state)
+		}, t0.Add(2*time.Second))
+		if state.SubtaskName != "NewModel.3mf" || state.LayerNum != 1 || state.ProgressPct != 0 || state.TotalLayerNum != 0 || state.RemainingMin != 0 {
+			t.Fatalf("explicit subtask change did not reset stale progress: %+v", state)
 		}
 
 		// Empty subtask_name + gcode_file on fresh print falls back to gcode_file.
@@ -367,6 +502,154 @@ func TestPrinterStateApplyDeltaSemantics(t *testing.T) {
 		}, t0)
 		if state2.SubtaskName != "fallback.gcode" {
 			t.Fatalf("expected fallback.gcode when subtask_name is empty, got %q", state2.SubtaskName)
+		}
+	})
+
+	t.Run("IDLE clears and stays clear despite residual fields while still merging temps and speed", func(t *testing.T) {
+		var state PrinterState
+		state.ApplyDelta(PrinterDelta{
+			GCodeState:    strPtr("RUNNING"),
+			SubtaskName:   strPtr("PrintA.3mf"),
+			LayerNum:      intPtr(50),
+			TotalLayerNum: intPtr(100),
+			ProgressPct:   intPtr(50),
+			RemainingMin:  intPtr(30),
+		}, t0)
+
+		// Entering IDLE with residual job fields in the same delta must NOT repopulate them,
+		// but must still update temperatures and print speed.
+		state.ApplyDelta(PrinterDelta{
+			GCodeState:      strPtr("IDLE"),
+			SubtaskName:     strPtr("PrintA.3mf"),
+			GCodeFile:       strPtr("plate_1.gcode"),
+			LayerNum:        intPtr(50),
+			TotalLayerNum:   intPtr(100),
+			ProgressPct:     intPtr(50),
+			RemainingMin:    intPtr(30),
+			NozzleTempC:     f64Ptr(42.5),
+			BedTempC:        f64Ptr(28.0),
+			PrintSpeedLevel: intPtr(2),
+		}, t0.Add(time.Second))
+		if state.GCodeState != "IDLE" || state.SubtaskName != "" || state.LayerNum != 0 || state.TotalLayerNum != 0 || state.ProgressPct != 0 || state.RemainingMin != 0 {
+			t.Fatalf("entering IDLE repopulated residual job fields: %+v", state)
+		}
+		if state.NozzleTempC != 42.5 || state.BedTempC != 28.0 || state.PrintSpeedLevel != 2 {
+			t.Fatalf("entering IDLE failed to merge temps/speed: %+v", state)
+		}
+
+		// Remaining IDLE with residual fields must stay cleared.
+		state.ApplyDelta(PrinterDelta{
+			SubtaskName:   strPtr("Residual.3mf"),
+			GCodeFile:     strPtr("residual.gcode"),
+			LayerNum:      intPtr(99),
+			TotalLayerNum: intPtr(100),
+			ProgressPct:   intPtr(99),
+			RemainingMin:  intPtr(1),
+			NozzleTempC:   f64Ptr(35.0),
+		}, t0.Add(2*time.Second))
+		if state.SubtaskName != "" || state.LayerNum != 0 || state.TotalLayerNum != 0 || state.ProgressPct != 0 || state.RemainingMin != 0 {
+			t.Fatalf("remaining IDLE repopulated residual job fields: %+v", state)
+		}
+		if state.NozzleTempC != 35.0 {
+			t.Fatalf("remaining IDLE failed to merge nozzle temp: %+v", state)
+		}
+	})
+
+	t.Run("RUNNING or PAUSE transitioning into PREPARE clears stale counters", func(t *testing.T) {
+		for _, prev := range []string{"RUNNING", "PAUSE"} {
+			var state PrinterState
+			state.ApplyDelta(PrinterDelta{
+				GCodeState:    strPtr(prev),
+				SubtaskName:   strPtr("OldJob.3mf"),
+				LayerNum:      intPtr(75),
+				TotalLayerNum: intPtr(100),
+				ProgressPct:   intPtr(75),
+				RemainingMin:  intPtr(12),
+			}, t0)
+
+			state.ApplyDelta(PrinterDelta{
+				GCodeState: strPtr("PREPARE"),
+			}, t0.Add(time.Second))
+			if state.GCodeState != "PREPARE" || state.SubtaskName != "" || state.LayerNum != 0 || state.TotalLayerNum != 0 || state.ProgressPct != 0 || state.RemainingMin != 0 {
+				t.Fatalf("%s -> PREPARE did not clear stale job counters: %+v", prev, state)
+			}
+		}
+	})
+
+	t.Run("FINISH and FAILED never overwrite existing SubtaskName or zero final stats", func(t *testing.T) {
+		for _, term := range []string{"FINISH", "FAILED"} {
+			var state PrinterState
+			state.ApplyDelta(PrinterDelta{
+				GCodeState:    strPtr("RUNNING"),
+				SubtaskName:   strPtr("FinalPrint.3mf"),
+				LayerNum:      intPtr(120),
+				TotalLayerNum: intPtr(120),
+				ProgressPct:   intPtr(100),
+				RemainingMin:  intPtr(0),
+			}, t0)
+
+			// Delta on terminal state with empty subtask_name + gcode_file must NOT overwrite SubtaskName or zero stats.
+			state.ApplyDelta(PrinterDelta{
+				GCodeState:  strPtr(term),
+				SubtaskName: strPtr(""),
+				GCodeFile:   strPtr("plate_1.gcode"),
+			}, t0.Add(time.Second))
+			if state.SubtaskName != "FinalPrint.3mf" || state.LayerNum != 120 || state.TotalLayerNum != 120 || state.ProgressPct != 100 {
+				t.Fatalf("%s overwrote existing SubtaskName or zeroed stats: %+v", term, state)
+			}
+
+			// Delta on terminal state when SubtaskName is empty MAY fall back to gcode_file without zeroing stats.
+			var emptySub PrinterState
+			emptySub.ApplyDelta(PrinterDelta{
+				GCodeState:    strPtr(term),
+				GCodeFile:     strPtr("recovered.gcode"),
+				LayerNum:      intPtr(80),
+				TotalLayerNum: intPtr(80),
+				ProgressPct:   intPtr(100),
+			}, t0)
+			if emptySub.SubtaskName != "recovered.gcode" || emptySub.LayerNum != 80 || emptySub.ProgressPct != 100 {
+				t.Fatalf("%s did not fall back to gcode_file when SubtaskName was empty: %+v", term, emptySub)
+			}
+		}
+	})
+
+	t.Run("ignores non-finite temperatures, clamps speed, and preserves comparability and JSON shape", func(t *testing.T) {
+		var state PrinterState
+		state.ApplyDelta(PrinterDelta{
+			GCodeState:      strPtr("RUNNING"),
+			NozzleTempC:     f64Ptr(215.0),
+			NozzleTargetC:   f64Ptr(220.0),
+			BedTempC:        f64Ptr(60.0),
+			BedTargetC:      f64Ptr(60.0),
+			PrintSpeedLevel: intPtr(2),
+		}, t0)
+
+		state.ApplyDelta(PrinterDelta{
+			NozzleTempC:     f64Ptr(math.NaN()),
+			NozzleTargetC:   f64Ptr(math.Inf(1)),
+			BedTempC:        f64Ptr(math.Inf(-1)),
+			BedTargetC:      f64Ptr(math.NaN()),
+			PrintSpeedLevel: intPtr(-3),
+		}, t0.Add(time.Second))
+
+		if state.NozzleTempC != 215.0 || state.NozzleTargetC != 220.0 || state.BedTempC != 60.0 || state.BedTargetC != 60.0 {
+			t.Fatalf("non-finite temperatures clobbered valid values: %+v", state)
+		}
+		if state.PrintSpeedLevel != 0 {
+			t.Fatalf("PrintSpeedLevel = %d, want clamped to 0", state.PrintSpeedLevel)
+		}
+
+		// Verify struct comparability and absence of unexported fields in JSON.
+		copyState := state
+		if copyState != state {
+			t.Fatal("expected PrinterState to remain comparable")
+		}
+		b, err := json.Marshal(state)
+		if err != nil {
+			t.Fatalf("json.Marshal(PrinterState): %v", err)
+		}
+		if strings.Contains(string(b), "subtaskFromGCodeFile") {
+			t.Fatalf("unexported field leaked into JSON: %s", string(b))
 		}
 	})
 
@@ -446,7 +729,112 @@ func TestAPIDTOValidators(t *testing.T) {
 	if err := (MediaMeta{DisplayRotationDeg: 90, Frames: 100, FPS: 24}).Validate(); err != nil {
 		t.Fatalf("expected valid MediaMeta, got %v", err)
 	}
+	if err := (MediaMeta{DisplayRotationDeg: 270}).Validate(); err != nil {
+		t.Fatalf("expected 270 deg MediaMeta valid, got %v", err)
+	}
+	if err := (MediaMeta{DisplayRotationDeg: 180}).Validate(); err == nil {
+		t.Fatal("expected 180 deg MediaMeta rejected per hardware/display rotation separation")
+	}
 	if err := (MediaMeta{DisplayRotationDeg: 45}).Validate(); err == nil {
 		t.Fatal("expected invalid MediaMeta rotation rejected")
+	}
+
+	// Per-rule alert threshold semantics.
+	if !AlertRuleQuotaWarn.SupportsThreshold() || !AlertRulePiOverheat.SupportsThreshold() {
+		t.Fatal("expected quota_warn and pi_overheat to support thresholds")
+	}
+	for _, rk := range []AlertRuleKey{
+		AlertRulePrintStarted, AlertRulePrintFinished, AlertRulePrintFailed,
+		AlertRulePiThrottled, AlertRuleCameraOnline, AlertRuleCameraOffline,
+	} {
+		if rk.SupportsThreshold() {
+			t.Fatalf("expected %q not to support threshold", rk)
+		}
+		if err := (UpdateAlertRuleRequest{ThresholdValue: f64Ptr(50)}).ValidateForRule(rk); err == nil {
+			t.Fatalf("expected threshold rejected for rule %q", rk)
+		}
+		if err := (UpdateAlertRuleRequest{CooldownSec: intPtr(60)}).ValidateForRule(rk); err != nil {
+			t.Fatalf("expected cooldown-only update valid for %q, got %v", rk, err)
+		}
+	}
+	// quota_warn allows 1..100
+	for _, okVal := range []float64{1, 85.5, 100} {
+		if err := (UpdateAlertRuleRequest{ThresholdValue: f64Ptr(okVal)}).ValidateForRule(AlertRuleQuotaWarn); err != nil {
+			t.Fatalf("quota_warn threshold %v should be valid, got %v", okVal, err)
+		}
+	}
+	for _, badVal := range []float64{0, 0.9, 100.1, math.NaN(), math.Inf(1)} {
+		if err := (UpdateAlertRuleRequest{ThresholdValue: f64Ptr(badVal)}).ValidateForRule(AlertRuleQuotaWarn); err == nil {
+			t.Fatalf("quota_warn threshold %v should be rejected", badVal)
+		}
+	}
+	// pi_overheat allows 40..100
+	for _, okVal := range []float64{40, 72.5, 100} {
+		if err := (UpdateAlertRuleRequest{ThresholdValue: f64Ptr(okVal)}).ValidateForRule(AlertRulePiOverheat); err != nil {
+			t.Fatalf("pi_overheat threshold %v should be valid, got %v", okVal, err)
+		}
+	}
+	for _, badVal := range []float64{39.9, 100.1, math.NaN(), math.Inf(-1)} {
+		if err := (UpdateAlertRuleRequest{ThresholdValue: f64Ptr(badVal)}).ValidateForRule(AlertRulePiOverheat); err == nil {
+			t.Fatalf("pi_overheat threshold %v should be rejected", badVal)
+		}
+	}
+
+	// UpdateAlertChannelRequest with explicit JSON null config is treated as omitted (PATCH semantics).
+	if err := (UpdateAlertChannelRequest{
+		Name:   strPtr("Renamed"),
+		Config: json.RawMessage(`null`),
+	}).Validate(); err != nil {
+		t.Fatalf("expected null config accepted in UpdateAlertChannelRequest, got %v", err)
+	}
+	if err := (UpdateAlertChannelRequest{
+		Config: json.RawMessage(`  null  `),
+	}).Validate(); err != nil {
+		t.Fatalf("expected padded null config accepted in UpdateAlertChannelRequest, got %v", err)
+	}
+	if err := (UpdateAlertChannelRequest{
+		Config: json.RawMessage(`["not-an-object"]`),
+	}).Validate(); err == nil {
+		t.Fatal("expected non-object config rejected in UpdateAlertChannelRequest")
+	}
+
+	// UTF-8 rune character bounds (multi-byte runes counted as characters, with byte cap on passwords).
+	// 100 2-byte runes = 200 bytes -> valid for channel name (<= 100 runes), 101 runes -> rejected.
+	name100 := strings.Repeat("é", 100)
+	name101 := strings.Repeat("é", 101)
+	if err := (CreateAlertChannelRequest{Kind: AlertChannelWebhook, Name: name100, Config: json.RawMessage(`{"url":"https://example.com"}`)}).Validate(); err != nil {
+		t.Fatalf("expected 100-rune channel name valid, got %v", err)
+	}
+	if err := (CreateAlertChannelRequest{Kind: AlertChannelWebhook, Name: name101, Config: json.RawMessage(`{"url":"https://example.com"}`)}).Validate(); err == nil {
+		t.Fatal("expected 101-rune channel name rejected")
+	}
+	if err := (UpdateAlertChannelRequest{Name: &name100}).Validate(); err != nil {
+		t.Fatalf("expected 100-rune update channel name valid, got %v", err)
+	}
+	if err := (UpdateAlertChannelRequest{Name: &name101}).Validate(); err == nil {
+		t.Fatal("expected 101-rune update channel name rejected")
+	}
+	// 120 2-byte runes valid for StartTimelapseRequest.Title, 121 rejected.
+	if err := (StartTimelapseRequest{Title: strings.Repeat("é", 120)}).Validate(); err != nil {
+		t.Fatalf("expected 120-rune timelapse title valid, got %v", err)
+	}
+	if err := (StartTimelapseRequest{Title: strings.Repeat("é", 121)}).Validate(); err == nil {
+		t.Fatal("expected 121-rune timelapse title rejected")
+	}
+	// 7 2-byte runes (14 bytes) rejected as < 8 characters; 8 2-byte runes accepted; > 1024 bytes rejected.
+	if err := (ChangePasswordRequest{CurrentPassword: "old-pass", NewPassword: strings.Repeat("é", 7)}).Validate(); err == nil {
+		t.Fatal("expected 7-rune (14-byte) new_password rejected")
+	}
+	if err := (ChangePasswordRequest{CurrentPassword: "old-pass", NewPassword: strings.Repeat("é", 8)}).Validate(); err != nil {
+		t.Fatalf("expected 8-rune new_password accepted, got %v", err)
+	}
+	if err := (ChangePasswordRequest{CurrentPassword: "old-pass", NewPassword: strings.Repeat("é", 513)}).Validate(); err == nil {
+		t.Fatal("expected >1024-byte new_password rejected for Argon2id DoS cap")
+	}
+
+	// TimelapseStatus includes interval_sec.
+	tsRaw, err := json.Marshal(TimelapseStatus{CameraID: "cam-1", Active: true, TriggerMode: string(TimelapseTriggerInterval), IntervalSec: 30})
+	if err != nil || !strings.Contains(string(tsRaw), `"interval_sec":30`) {
+		t.Fatalf("expected interval_sec in TimelapseStatus JSON, got %s err=%v", string(tsRaw), err)
 	}
 }

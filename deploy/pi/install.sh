@@ -13,6 +13,7 @@ INSTALL_BIN="/usr/local/bin/a1cam-edge"
 STAGED_BIN="${INSTALL_BIN}.new"
 CONFIG_DIR="/etc/a1cam"
 CONFIG_FILE="${CONFIG_DIR}/edge.yaml"
+ENV_FILE="${CONFIG_DIR}/edge.env"
 SERVICE_SRC="${SCRIPT_DIR}/a1cam-edge.service"
 CONFIG_EXAMPLE="${SCRIPT_DIR}/edge.yaml.example"
 SERVICE_DST="/etc/systemd/system/a1cam-edge.service"
@@ -53,6 +54,10 @@ verify_sha256() {
   bin_dir="$(cd -- "$(dirname -- "${BINARY_SRC}")" && pwd)"
 
   if [[ -n "${A1CAM_SHA256:-}" ]]; then
+    if [[ ! "${A1CAM_SHA256}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+      echo "error: A1CAM_SHA256 must be a 64-character hexadecimal SHA-256 digest" >&2
+      exit 1
+    fi
     expected="${A1CAM_SHA256}"
   else
     local sums_file=""
@@ -62,7 +67,27 @@ verify_sha256() {
       sums_file="${SCRIPT_DIR}/SHA256SUMS.txt"
     fi
     if [[ -n "${sums_file}" ]]; then
-      expected="$(awk -v name="${bin_name}" '$2 == name || $2 == ("*" name) { print $1; exit }' "${sums_file}")"
+      expected="$(awk -v name="${bin_name}" '
+        {
+          sub(/\r$/, "")
+          if ($0 ~ /^[[:space:]]*($|#)/) next
+          file = $2
+          sub(/^\*/, "", file)
+          sub(/^\.\//, "", file)
+          if (file == name) {
+            print $1
+            exit
+          }
+        }
+      ' "${sums_file}")"
+      if [[ -z "${expected}" ]]; then
+        echo "error: ${sums_file} exists but has no matching entry for ${bin_name}" >&2
+        exit 1
+      fi
+      if [[ ! "${expected}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        echo "error: invalid SHA-256 digest for ${bin_name} in ${sums_file}" >&2
+        exit 1
+      fi
     fi
   fi
 
@@ -77,13 +102,42 @@ verify_sha256() {
   fi
 }
 
+run_check_config() {
+  (
+    if [[ -f "${ENV_FILE}" ]]; then
+      local line key val
+      while IFS= read -r line || [[ -n "${line}" ]]; do
+        line="${line%$'\r'}"
+        if [[ "${line}" =~ ^[[:space:]]*($|#|;) ]]; then
+          continue
+        fi
+        if [[ "${line}" =~ ^[[:space:]]*(A1CAM_[A-Za-z0-9_]+)[[:space:]]*=(.*)$ ]]; then
+          key="${BASH_REMATCH[1]}"
+          val="${BASH_REMATCH[2]}"
+          val="${val#"${val%%[![:space:]]*}"}"
+          val="${val%"${val##*[![:space:]]}"}"
+          if [[ "${#val}" -ge 2 ]]; then
+            if [[ "${val:0:1}" == '"' && "${val: -1}" == '"' ]]; then
+              val="${val:1:${#val}-2}"
+            elif [[ "${val:0:1}" == "'" && "${val: -1}" == "'" ]]; then
+              val="${val:1:${#val}-2}"
+            fi
+          fi
+          export "${key}=${val}"
+        fi
+      done < "${ENV_FILE}"
+    fi
+    exec "${STAGED_BIN}" -config "${CONFIG_FILE}" -check-config
+  )
+}
+
 verify_sha256
 
 echo "==> Installing system dependencies (rpicam-apps-lite, ffmpeg)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y --no-install-recommends ffmpeg ca-certificates
-if ! command -v rpicam-vid >/dev/null 2>&1; then
+if ! command -v rpicam-vid >/dev/null 2>&1 || ! command -v rpicam-still >/dev/null 2>&1; then
   apt-get install -y --no-install-recommends rpicam-apps-lite
 fi
 
@@ -108,13 +162,17 @@ else
   chown root:a1cam "${CONFIG_FILE}"
   chmod 0640 "${CONFIG_FILE}"
 fi
+if [[ -f "${ENV_FILE}" ]]; then
+  chown root:a1cam "${ENV_FILE}"
+  chmod 0640 "${ENV_FILE}"
+fi
 
 echo "==> Staging and validating binary before atomic install"
 install -m 0755 "${BINARY_SRC}" "${STAGED_BIN}"
 "${STAGED_BIN}" -version
 if [[ "${CONFIG_CREATED}" -eq 0 ]]; then
   echo "==> Validating ${CONFIG_FILE} with staged binary"
-  "${STAGED_BIN}" -config "${CONFIG_FILE}" -check-config
+  run_check_config
 fi
 
 echo "==> Installing binary atomically to ${INSTALL_BIN}"

@@ -220,7 +220,7 @@ func (m *Manager) saveSnapshotBytes(ctx context.Context, cam store.Camera, jpegB
 		CreatedAt:   now,
 	})
 	if err != nil {
-		_ = m.mediaStore.Delete(ctx, objKey)
+		m.rollbackDeleteObject(ctx, objKey)
 		return store.MediaItem{}, err
 	}
 

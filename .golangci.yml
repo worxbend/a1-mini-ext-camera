@@ -39,12 +39,6 @@ linters:
     gosec:
       excludes:
         - G104 # covered by errcheck
-        - G115 # bounded integer conversions (e.g. decoded Argon2 key length)
-        - G117 # internal server-side struct marshaling to SQLite (API responses use redacted views)
-        - G118 # long-lived job cancel funcs stored on struct and invoked on finish/abort/close
-        - G202 # SQL WHERE clauses assembled from constant predicate literals with bound ? placeholders
-        - G304 # internal config/staging/storage file paths validated before open
-        - G404 # non-cryptographic retry backoff jitter via math/rand/v2
 
   exclusions:
     generated: lax
@@ -67,7 +61,7 @@ linters:
       - path: apps/edge/internal/telemetry/
         linters:
           - gosec
-        text: "G204"
+        text: "G204|G304"
       - path: apps/backend/internal/media/
         linters:
           - gosec
@@ -76,3 +70,31 @@ linters:
         linters:
           - gosec
         text: "G402|G123"
+      - path: apps/backend/internal/auth/password\.go
+        linters:
+          - gosec
+        text: "G115"
+      - path: apps/backend/internal/alerts/engine\.go
+        linters:
+          - gosec
+        text: "G117"
+      - path: apps/backend/internal/media/timelapse\.go
+        linters:
+          - gosec
+        text: "G118"
+      - path: apps/backend/internal/store/media\.go
+        linters:
+          - gosec
+        text: "G202"
+      - path: apps/backend/internal/(media|storage)/
+        linters:
+          - gosec
+        text: "G304"
+      - path: apps/backend/internal/storage/oci\.go
+        linters:
+          - gosec
+        text: "G404"
+      - path: apps/edge/internal/agent/
+        linters:
+          - gosec
+        text: "G404"

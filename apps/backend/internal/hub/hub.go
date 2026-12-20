@@ -72,9 +72,13 @@ type cameraState struct {
 	updatedAt    time.Time
 	viewers      map[string]time.Time
 	idleTimer    *time.Timer
+	idleGen      uint64
 	offlineTimer *time.Timer
+	offlineGen   uint64
 	retryTimer   *time.Timer
+	retryGen     uint64
 	retryAttempt int
+	startGen     uint64
 	wasOnline    bool
 	hookCh       chan func()
 	hookClosed   bool
@@ -164,7 +168,8 @@ func (h *Hub) stateLocked(camID string) *cameraState {
 	return cs
 }
 
-func stopTimer(t **time.Timer) {
+func cancelTimer(t **time.Timer, gen *uint64) {
+	*gen++
 	if *t != nil {
 		(*t).Stop()
 		*t = nil
@@ -243,9 +248,9 @@ func (h *Hub) Close() {
 	}
 	h.closed = true
 	for _, cs := range h.cameras {
-		stopTimer(&cs.idleTimer)
-		stopTimer(&cs.offlineTimer)
-		stopTimer(&cs.retryTimer)
+		cancelTimer(&cs.idleTimer, &cs.idleGen)
+		cancelTimer(&cs.offlineTimer, &cs.offlineGen)
+		cancelTimer(&cs.retryTimer, &cs.retryGen)
 		if cs.edge != nil {
 			senders = append(senders, cs.edge.sender)
 			cs.edge = nil

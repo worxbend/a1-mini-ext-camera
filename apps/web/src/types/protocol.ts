@@ -4,7 +4,21 @@ export type StreamStatus = "idle" | "starting" | "live" | "stopping" | "error";
 
 export type RotationDeg = 0 | 90 | 180 | 270;
 
+export type HardwareRotationDeg = 0 | 180;
+
+export type DisplayRotationDeg = 0 | 90 | 270;
+
+export function hardwareRotationDeg(deg: RotationDeg): HardwareRotationDeg {
+  return deg === 180 ? 180 : 0;
+}
+
+export function controlsDisplayRotationDeg(deg: RotationDeg): DisplayRotationDeg {
+  return deg === 90 || deg === 270 ? deg : 0;
+}
+
 export type AWBMode = "auto" | "tungsten" | "fluorescent" | "indoor" | "daylight" | "cloudy";
+
+export type TimelapseTriggerMode = "layer" | "interval" | "both";
 
 export type GCodeState = "" | "IDLE" | "PREPARE" | "RUNNING" | "PAUSE" | "FINISH" | "FAILED";
 
@@ -41,7 +55,7 @@ export interface CameraControls {
 
 export interface TimelapseConfig {
   enabled: boolean;
-  trigger_mode: "layer" | "interval" | "both";
+  trigger_mode: TimelapseTriggerMode;
   interval_sec: number;
   output_fps: number;
 }
@@ -51,13 +65,38 @@ export interface TimelapseStatus {
   active: boolean;
   job_id?: string;
   subtask_name?: string;
-  trigger_mode?: TimelapseConfig["trigger_mode"];
+  trigger_mode?: TimelapseTriggerMode;
+  interval_sec?: number;
   frame_count: number;
   last_layer: number;
   output_fps?: number;
   started_at?: string;
   last_capture_at?: string;
   manual?: boolean;
+}
+
+export interface StartTimelapseRequest {
+  title?: string;
+  trigger_mode?: TimelapseTriggerMode;
+  interval_sec?: number;
+  output_fps?: number;
+}
+
+export interface StopTimelapseRequest {
+  discard?: boolean;
+}
+
+export interface ChangePasswordRequest {
+  current_password: string;
+  new_password: string;
+}
+
+export interface UpdateCameraControlsRequest {
+  preset?: string;
+  profile?: StreamProfile;
+  controls?: CameraControls;
+  mode?: StreamMode;
+  timelapse_config?: TimelapseConfig;
 }
 
 export interface HelloPayload {
@@ -137,7 +176,7 @@ export interface WatchResponse {
 }
 
 export interface MediaMeta {
-  display_rotation_deg?: RotationDeg;
+  display_rotation_deg?: DisplayRotationDeg;
   frames?: number;
   fps?: number;
 }
@@ -146,21 +185,20 @@ export function parseMediaMeta(metaJson?: string): MediaMeta {
   if (!metaJson) return {};
   try {
     const parsed: unknown = JSON.parse(metaJson);
-    if (!parsed || typeof parsed !== "object") return {};
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
     const rec = parsed as Record<string, unknown>;
     const out: MediaMeta = {};
     if (
       rec.display_rotation_deg === 0 ||
       rec.display_rotation_deg === 90 ||
-      rec.display_rotation_deg === 180 ||
       rec.display_rotation_deg === 270
     ) {
       out.display_rotation_deg = rec.display_rotation_deg;
     }
-    if (typeof rec.frames === "number" && Number.isFinite(rec.frames)) {
+    if (typeof rec.frames === "number" && Number.isInteger(rec.frames) && rec.frames >= 0) {
       out.frames = rec.frames;
     }
-    if (typeof rec.fps === "number" && Number.isFinite(rec.fps)) {
+    if (typeof rec.fps === "number" && Number.isInteger(rec.fps) && rec.fps >= 0) {
       out.fps = rec.fps;
     }
     return out;
@@ -171,7 +209,7 @@ export function parseMediaMeta(metaJson?: string): MediaMeta {
 
 export function displayRotationDeg(
   source?: string | MediaMeta | { meta_json?: string } | null,
-): RotationDeg {
+): DisplayRotationDeg {
   if (!source) return 0;
   let meta: MediaMeta;
   if (typeof source === "string") {
@@ -184,7 +222,7 @@ export function displayRotationDeg(
     meta = {};
   }
   const deg = meta.display_rotation_deg;
-  return deg === 90 || deg === 180 || deg === 270 ? deg : 0;
+  return deg === 90 || deg === 270 ? deg : 0;
 }
 
 export interface MediaItem {
@@ -211,7 +249,80 @@ export interface MediaListResponse {
   items: MediaItem[];
   used_bytes: number;
   quota_bytes: number;
-  by_kind: Partial<Record<MediaKind, MediaKindStat>> & Record<string, MediaKindStat>;
+  by_kind: Partial<Record<MediaKind, MediaKindStat>>;
+}
+
+export interface TelegramAlertChannelConfig {
+  bot_token: string;
+  chat_id: string;
+  api_base_url?: string;
+}
+
+export interface DiscordAlertChannelConfig {
+  webhook_url: string;
+}
+
+export interface WebhookAlertChannelConfig {
+  url: string;
+  secret?: string;
+}
+
+export type AlertChannelConfig =
+  | TelegramAlertChannelConfig
+  | DiscordAlertChannelConfig
+  | WebhookAlertChannelConfig;
+
+export interface TelegramAlertChannelConfigPatch {
+  bot_token?: string;
+  chat_id?: string;
+  api_base_url?: string;
+}
+
+export interface DiscordAlertChannelConfigPatch {
+  webhook_url?: string;
+}
+
+export interface WebhookAlertChannelConfigPatch {
+  url?: string;
+  secret?: string;
+  clear_secret?: boolean;
+}
+
+export type AlertChannelConfigPatch =
+  | TelegramAlertChannelConfigPatch
+  | DiscordAlertChannelConfigPatch
+  | WebhookAlertChannelConfigPatch;
+
+export type CreateAlertChannelRequest =
+  | {
+      kind: "telegram";
+      name: string;
+      config: TelegramAlertChannelConfig;
+      enabled?: boolean;
+    }
+  | {
+      kind: "discord";
+      name: string;
+      config: DiscordAlertChannelConfig;
+      enabled?: boolean;
+    }
+  | {
+      kind: "webhook";
+      name: string;
+      config: WebhookAlertChannelConfig;
+      enabled?: boolean;
+    };
+
+export interface UpdateAlertChannelRequest {
+  name?: string;
+  config?: AlertChannelConfigPatch;
+  enabled?: boolean;
+}
+
+export interface UpdateAlertRuleRequest {
+  enabled?: boolean;
+  threshold_value?: number;
+  cooldown_sec?: number;
 }
 
 export interface AlertChannelConfigSummary {

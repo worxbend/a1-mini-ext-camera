@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"errors"
 	"time"
 
 	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/store"
@@ -12,23 +13,28 @@ func (h *Hub) AcquireViewer(cam store.Camera, viewerID string, leaseTTL time.Dur
 	if leaseTTL <= 0 {
 		leaseTTL = 45 * time.Second
 	}
-	var needStart bool
+	var attempt *startAttempt
 
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return "", false, errors.New("hub is closed")
+	}
 	cs := h.stateLocked(cam.ID)
 	cs.viewers[viewerID] = time.Now().Add(leaseTTL)
-	stopTimer(&cs.idleTimer)
+	cancelTimer(&cs.idleTimer, &cs.idleGen)
 	online = cs.edge != nil
-	if online && (cs.status == protocol.StreamStatusIdle || cs.status == protocol.StreamStatusError) {
-		needStart = true
+	if online && (cs.status == protocol.StreamStatusIdle || cs.status == protocol.StreamStatusError || cs.status == protocol.StreamStatusStopping) {
+		attempt = h.prepareStartLocked(cs, &cam, false, true)
 	}
 	h.mu.Unlock()
 
 	playbackToken = h.tokens.MintPlaybackToken(cam.ID, cam.StreamPath(), 15*time.Minute)
-	if needStart {
-		err = h.StartStream(cam)
+	if attempt != nil {
+		err = h.executeStart(attempt)
+	} else {
+		h.broadcastStatus(cam.ID)
 	}
-	h.broadcastStatus(cam.ID)
 	return playbackToken, online, err
 }
 
@@ -43,7 +49,11 @@ func (h *Hub) ReleaseViewer(cam store.Camera, viewerID string) {
 	delete(cs.viewers, viewerID)
 	if cs.edge != nil {
 		cs.edge.camera = cam
-		h.scheduleIdleStopLocked(cam, cs)
+		if !h.isStreamDemandedLocked(cs) {
+			cancelTimer(&cs.retryTimer, &cs.retryGen)
+			cs.retryAttempt = 0
+			h.scheduleIdleStopLocked(cam, cs)
+		}
 	}
 	h.mu.Unlock()
 
@@ -66,7 +76,9 @@ func (h *Hub) SweepExpiredViewers() {
 		}
 		if removed {
 			changed = append(changed, camID)
-			if cs.edge != nil {
+			if cs.edge != nil && !h.isStreamDemandedLocked(cs) {
+				cancelTimer(&cs.retryTimer, &cs.retryGen)
+				cs.retryAttempt = 0
 				h.scheduleIdleStopLocked(cs.edge.camera, cs)
 			}
 		}
@@ -82,7 +94,9 @@ func (h *Hub) scheduleIdleStopLocked(cam store.Camera, cs *cameraState) {
 	if h.closed || len(cs.viewers) > 0 || cam.Mode == protocol.StreamModeAlwaysOn || cs.recording || cs.edge == nil {
 		return
 	}
-	stopTimer(&cs.idleTimer)
+	cancelTimer(&cs.idleTimer, &cs.idleGen)
+	gen := cs.idleGen
+	camID := cam.ID
 	grace := h.idleGrace
 	cs.idleTimer = time.AfterFunc(grace, func() {
 		h.mu.Lock()
@@ -90,12 +104,29 @@ func (h *Hub) scheduleIdleStopLocked(cam store.Camera, cs *cameraState) {
 			h.mu.Unlock()
 			return
 		}
-		st, exists := h.cameras[cam.ID]
-		if !exists || len(st.viewers) > 0 || st.recording || st.edge == nil || st.edge.camera.Mode == protocol.StreamModeAlwaysOn {
+		st, exists := h.cameras[camID]
+		if !exists || st != cs || st.idleGen != gen {
 			h.mu.Unlock()
 			return
 		}
+		st.idleTimer = nil
+		if len(st.viewers) > 0 || st.recording || st.edge == nil || st.edge.camera.Mode == protocol.StreamModeAlwaysOn {
+			h.mu.Unlock()
+			return
+		}
+		cancelTimer(&st.retryTimer, &st.retryGen)
+		st.retryAttempt = 0
+		if st.status == protocol.StreamStatusIdle || st.status == protocol.StreamStatusStopping {
+			h.mu.Unlock()
+			return
+		}
+		st.status = protocol.StreamStatusStopping
+		st.statusDetail = ""
+		st.updatedAt = time.Now().UTC()
+		sender := st.edge.sender
 		h.mu.Unlock()
-		_ = h.StopStream(cam.ID)
+
+		h.broadcastStatus(camID)
+		_ = sendCommandToSender(sender, protocol.TypeStopStream, "", nil)
 	})
 }

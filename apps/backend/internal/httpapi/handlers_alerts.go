@@ -56,7 +56,8 @@ func (s *Server) handleCreateAlertChannel(w http.ResponseWriter, r *http.Request
 	}
 	name := strings.TrimSpace(req.Name)
 	cfgStr := string(bytes.TrimSpace(req.Config))
-	if err := alerts.ValidateChannelConfig(string(req.Kind), cfgStr); err != nil {
+	normCfg, err := alerts.NormalizeAndValidateChannelConfig(string(req.Kind), cfgStr)
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -68,7 +69,7 @@ func (s *Server) handleCreateAlertChannel(w http.ResponseWriter, r *http.Request
 	ch, err := s.deps.Store.CreateAlertChannel(r.Context(), store.AlertChannel{
 		Kind:       string(req.Kind),
 		Name:       name,
-		ConfigJSON: cfgStr,
+		ConfigJSON: normCfg,
 		Enabled:    enabled,
 	})
 	if err != nil {
@@ -93,13 +94,12 @@ func (s *Server) handleUpdateAlertChannel(w http.ResponseWriter, r *http.Request
 	if !decodeJSON(w, r, &req, 32<<10) {
 		return
 	}
+	if err := req.Validate(); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	if req.Name != nil {
-		name := strings.TrimSpace(*req.Name)
-		if name == "" || len(name) > 100 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "channel name must be 1..100 characters"})
-			return
-		}
-		ch.Name = name
+		ch.Name = strings.TrimSpace(*req.Name)
 	}
 
 	trimmedCfg := bytes.TrimSpace(req.Config)
@@ -180,7 +180,7 @@ func (s *Server) handleUpdateAlertRule(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req, 16<<10) {
 		return
 	}
-	if err := req.Validate(); err != nil {
+	if err := req.ValidateForRule(ruleKey); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -22,10 +24,12 @@ import (
 )
 
 const (
-	maxStderrBytes      = 8 * 1024
-	defaultGracePeriod  = 300 * time.Millisecond
-	defaultStillTimeout = 10 * time.Second
-	defaultWaitDelay    = 2 * time.Second
+	maxStderrBytes          = 8 * 1024
+	defaultGracePeriod      = 300 * time.Millisecond
+	defaultStillTimeout     = 10 * time.Second
+	defaultWaitDelay        = 2 * time.Second
+	defaultLiveConfirmDelay = 1200 * time.Millisecond
+	livenessOpMuSlack       = 5 * time.Second
 )
 
 // ErrBusyStreaming is returned by CaptureStill when rpicam-vid currently holds the CSI camera.
@@ -40,16 +44,19 @@ var (
 // Supervisor enforces the Single-CSI-Owner invariant on Raspberry Pi Zero 2 W:
 // rpicam-still is never invoked while rpicam-vid owns the CSI device.
 type Supervisor struct {
-	rpicamVidBin   string
-	rpicamStillBin string
-	ffmpegBin      string
-	logger         *slog.Logger
-	gracePeriod    time.Duration
-	stillTimeout   time.Duration
+	rpicamVidBin     string
+	rpicamStillBin   string
+	ffmpegBin        string
+	logger           *slog.Logger
+	gracePeriod      time.Duration
+	stillTimeout     time.Duration
+	liveConfirmDelay time.Duration
+	now              func() time.Time
 
 	// opMu serializes CSI hardware operations (StartStream, StopStream, CaptureStill)
 	// so rpicam-vid and rpicam-still never overlap.
-	opMu sync.Mutex
+	opMu                sync.Mutex
+	opHoldStartUnixNano atomic.Int64
 
 	// mu protects short-lived state reads/writes only so IsStreaming/ActiveCommand never stall.
 	mu           sync.Mutex
@@ -74,12 +81,14 @@ func NewSupervisor(rpicamVidBin, rpicamStillBin, ffmpegBin string, logger *slog.
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	return &Supervisor{
-		rpicamVidBin:   rpicamVidBin,
-		rpicamStillBin: rpicamStillBin,
-		ffmpegBin:      ffmpegBin,
-		logger:         logger,
-		gracePeriod:    defaultGracePeriod,
-		stillTimeout:   defaultStillTimeout,
+		rpicamVidBin:     rpicamVidBin,
+		rpicamStillBin:   rpicamStillBin,
+		ffmpegBin:        ffmpegBin,
+		logger:           logger,
+		gracePeriod:      defaultGracePeriod,
+		stillTimeout:     defaultStillTimeout,
+		liveConfirmDelay: defaultLiveConfirmDelay,
+		now:              time.Now,
 	}
 }
 
@@ -144,8 +153,16 @@ func BuildRpicamStillArgs(controls protocol.CameraControls) []string {
 
 // BuildSRTURL constructs the encrypted SRT caller URL for MediaMTX ingest.
 func BuildSRTURL(cmd protocol.StartStreamCommand) (string, error) {
-	if cmd.SRTAddress == "" {
-		return "", errors.New("missing srt_address")
+	if cmd.SRTAddress == "" || cmd.SRTAddress != strings.TrimSpace(cmd.SRTAddress) {
+		return "", fmt.Errorf("invalid srt_address %q (expected trimmed host:port)", cmd.SRTAddress)
+	}
+	host, portStr, err := net.SplitHostPort(cmd.SRTAddress)
+	if err != nil || host == "" || strings.ContainsAny(host, " \t\r\n/?#@") {
+		return "", fmt.Errorf("invalid srt_address %q (expected valid host:port)", cmd.SRTAddress)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 || portStr != strconv.Itoa(port) {
+		return "", fmt.Errorf("invalid srt_address port %q", portStr)
 	}
 	streamID, err := cmd.FormatSRTStreamID()
 	if err != nil {
@@ -158,15 +175,12 @@ func BuildSRTURL(cmd protocol.StartStreamCommand) (string, error) {
 	if cmd.SRTPassphrase != "" {
 		q.Set("passphrase", cmd.SRTPassphrase)
 	}
-	return fmt.Sprintf("srt://%s?%s", cmd.SRTAddress, q.Encode()), nil
+	return fmt.Sprintf("srt://%s?%s", net.JoinHostPort(host, portStr), q.Encode()), nil
 }
 
 // StartStream stops any running stream and starts `rpicam-vid | ffmpeg -> srt://...`.
 func (s *Supervisor) StartStream(parentCtx context.Context, cmd protocol.StartStreamCommand, onState func(protocol.StreamStatus, string)) error {
-	if err := cmd.Profile.Validate(); err != nil {
-		return err
-	}
-	if err := cmd.Controls.Validate(); err != nil {
+	if err := cmd.Validate(); err != nil {
 		return err
 	}
 	srtURL, err := BuildSRTURL(cmd)
@@ -174,8 +188,8 @@ func (s *Supervisor) StartStream(parentCtx context.Context, cmd protocol.StartSt
 		return err
 	}
 
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
+	s.lockOp()
+	defer s.unlockOp()
 
 	// Ensure previous CSI owner exits completely before starting a new one.
 	s.stopStreamLocked()
@@ -195,19 +209,72 @@ func (s *Supervisor) StartStream(parentCtx context.Context, cmd protocol.StartSt
 	s.streamDone = done
 	s.mu.Unlock()
 
-	if onState != nil {
-		onState(protocol.StreamStatusStarting, "")
-	}
-
 	go s.runPipeline(ctx, cancel, done, cmdCopy, srtURL, onState)
 	return nil
 }
 
 // StopStream halts the active capture pipeline and waits for CSI release.
 func (s *Supervisor) StopStream() {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
+	s.lockOp()
+	defer s.unlockOp()
 	s.stopStreamLocked()
+}
+
+// CheckLiveness verifies that CSI hardware operations (opMu) have not been held
+// continuously past stillTimeout + 5s. It never blocks on opMu.
+func (s *Supervisor) CheckLiveness() error {
+	start := s.opHoldStartUnixNano.Load()
+	if start == 0 {
+		return nil
+	}
+	maxHold := s.stillTimeoutDuration() + livenessOpMuSlack
+	held := s.nowTime().Sub(time.Unix(0, start))
+	if held > maxHold {
+		return fmt.Errorf("camera supervisor opMu held for %s (limit %s)", held.Round(time.Millisecond), maxHold)
+	}
+	return nil
+}
+
+func (s *Supervisor) lockOp() {
+	s.opMu.Lock()
+	s.opHoldStartUnixNano.Store(s.nowTime().UnixNano())
+}
+
+func (s *Supervisor) unlockOp() {
+	s.opHoldStartUnixNano.Store(0)
+	s.opMu.Unlock()
+}
+
+func (s *Supervisor) nowTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func (s *Supervisor) stillTimeoutDuration() time.Duration {
+	if s.stillTimeout > 0 {
+		return s.stillTimeout
+	}
+	return defaultStillTimeout
+}
+
+func (s *Supervisor) liveConfirmDuration() time.Duration {
+	if s.liveConfirmDelay > 0 {
+		return s.liveConfirmDelay
+	}
+	return defaultLiveConfirmDelay
+}
+
+func (s *Supervisor) clearStreamState(done chan struct{}) {
+	s.mu.Lock()
+	if s.streamDone == done {
+		s.streaming = false
+		s.activeCmd = nil
+		s.cancelStream = nil
+		s.streamDone = nil
+	}
+	s.mu.Unlock()
 }
 
 func (s *Supervisor) stopStreamLocked() {
@@ -244,8 +311,8 @@ func (s *Supervisor) IsStreaming() bool {
 
 // CaptureStill captures a single JPEG frame ONLY when the CSI camera is idle.
 func (s *Supervisor) CaptureStill(ctx context.Context, controls protocol.CameraControls) ([]byte, error) {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
+	s.lockOp()
+	defer s.unlockOp()
 
 	if s.IsStreaming() {
 		return nil, ErrBusyStreaming
@@ -254,11 +321,7 @@ func (s *Supervisor) CaptureStill(ctx context.Context, controls protocol.CameraC
 		return nil, err
 	}
 
-	timeout := s.stillTimeout
-	if timeout <= 0 {
-		timeout = defaultStillTimeout
-	}
-	capCtx, cancel := context.WithTimeout(ctx, timeout)
+	capCtx, cancel := context.WithTimeout(ctx, s.stillTimeoutDuration())
 	defer cancel()
 
 	cmd := exec.CommandContext(capCtx, s.rpicamStillBin, BuildRpicamStillArgs(controls)...)
@@ -295,18 +358,24 @@ func (s *Supervisor) CaptureStill(ctx context.Context, controls protocol.CameraC
 func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc, done chan struct{}, cmd protocol.StartStreamCommand, srtURL string, onState func(protocol.StreamStatus, string)) {
 	defer func() {
 		cancel()
-		s.mu.Lock()
-		if s.streamDone == done {
-			s.streaming = false
-			s.activeCmd = nil
-			s.cancelStream = nil
-			s.streamDone = nil
-		}
-		s.mu.Unlock()
+		s.clearStreamState(done)
 		close(done)
 	}()
 
 	if ctx.Err() != nil {
+		s.clearStreamState(done)
+		if onState != nil {
+			onState(protocol.StreamStatusIdle, "")
+		}
+		return
+	}
+
+	if onState != nil {
+		onState(protocol.StreamStatusStarting, "")
+	}
+
+	if ctx.Err() != nil {
+		s.clearStreamState(done)
 		if onState != nil {
 			onState(protocol.StreamStatusIdle, "")
 		}
@@ -315,6 +384,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 
 	pr, pw, err := os.Pipe()
 	if err != nil {
+		s.clearStreamState(done)
 		if onState != nil {
 			onState(protocol.StreamStatusError, err.Error())
 		}
@@ -323,6 +393,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 
 	vid := exec.Command(s.rpicamVidBin, BuildRpicamVidArgs(cmd.Profile, cmd.Controls)...)
 	vid.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	vid.WaitDelay = defaultWaitDelay
 	vid.Stdout = pw
 
 	ff := exec.Command(s.ffmpegBin,
@@ -335,6 +406,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 		srtURL,
 	)
 	ff.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	ff.WaitDelay = defaultWaitDelay
 	ff.Stdin = pr
 
 	vidErr := newTailBuffer(maxStderrBytes)
@@ -345,6 +417,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 	if ctx.Err() != nil {
 		_ = pr.Close()
 		_ = pw.Close()
+		s.clearStreamState(done)
 		if onState != nil {
 			onState(protocol.StreamStatusIdle, "")
 		}
@@ -357,6 +430,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 		_ = pw.Close()
 		detail := redactSRTSecrets(fmt.Sprintf("start ffmpeg: %v", err), cmd)
 		s.logger.Warn("stream pipeline failed to start ffmpeg", "detail", detail)
+		s.clearStreamState(done)
 		if onState != nil {
 			onState(protocol.StreamStatusError, detail)
 		}
@@ -367,6 +441,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 	if ctx.Err() != nil {
 		_ = pw.Close()
 		terminateProcs(s.graceDuration(), ffProc)
+		s.clearStreamState(done)
 		if onState != nil {
 			onState(protocol.StreamStatusIdle, "")
 		}
@@ -379,6 +454,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 		terminateProcs(s.graceDuration(), ffProc)
 		detail := redactSRTSecrets(fmt.Sprintf("start rpicam-vid: %v", err), cmd)
 		s.logger.Warn("stream pipeline failed to start rpicam-vid", "detail", detail)
+		s.clearStreamState(done)
 		if onState != nil {
 			onState(protocol.StreamStatusError, detail)
 		}
@@ -396,6 +472,66 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 
 	if ctx.Err() != nil {
 		teardown()
+		s.clearStreamState(done)
+		if onState != nil {
+			onState(protocol.StreamStatusIdle, "")
+		}
+		return
+	}
+
+	// Confirm both processes survive the startup window before declaring Live so rapid
+	// startup failures (e.g. rejected SRT auth or busy CSI) do not reset backend backoff.
+	confirmTimer := time.NewTimer(s.liveConfirmDuration())
+	var exitErr error
+	var exitedEarly bool
+	select {
+	case <-ctx.Done():
+		confirmTimer.Stop()
+		teardown()
+		s.clearStreamState(done)
+		if onState != nil {
+			onState(protocol.StreamStatusIdle, "")
+		}
+		return
+	case <-ffProc.done:
+		confirmTimer.Stop()
+		teardown()
+		exitErr = ffProc.err
+		if exitErr == nil {
+			exitErr = vidProc.err
+		}
+		exitedEarly = true
+	case <-vidProc.done:
+		confirmTimer.Stop()
+		teardown()
+		exitErr = vidProc.err
+		if exitErr == nil {
+			exitErr = ffProc.err
+		}
+		exitedEarly = true
+	case <-confirmTimer.C:
+	}
+
+	if exitedEarly {
+		s.clearStreamState(done)
+		if ctx.Err() != nil {
+			if onState != nil {
+				onState(protocol.StreamStatusIdle, "")
+			}
+			return
+		}
+		detail := buildExitDetail(exitErr, vidErr.String(), ffErr.String())
+		detail = redactSRTSecrets(detail, cmd)
+		s.logger.Warn("stream pipeline exited before live confirmation", "detail", detail)
+		if onState != nil {
+			onState(protocol.StreamStatusError, detail)
+		}
+		return
+	}
+
+	if ctx.Err() != nil {
+		teardown()
+		s.clearStreamState(done)
 		if onState != nil {
 			onState(protocol.StreamStatusIdle, "")
 		}
@@ -406,10 +542,10 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 		onState(protocol.StreamStatusLive, "")
 	}
 
-	var exitErr error
 	select {
 	case <-ctx.Done():
 		teardown()
+		s.clearStreamState(done)
 		if onState != nil {
 			onState(protocol.StreamStatusIdle, "")
 		}
@@ -428,6 +564,7 @@ func (s *Supervisor) runPipeline(ctx context.Context, cancel context.CancelFunc,
 		}
 	}
 
+	s.clearStreamState(done)
 	if ctx.Err() != nil {
 		if onState != nil {
 			onState(protocol.StreamStatusIdle, "")

@@ -125,6 +125,59 @@ func (s *Store) UpdateUserPassword(ctx context.Context, userID, newPasswordHash,
 	return nil
 }
 
+// RotateUserPassword atomically verifies expectedPrevHash, updates the user's password hash,
+// revokes all existing sessions for userID, and inserts the new rotated session inside a single writer tx.
+// Returns ErrNotFound if userID does not exist, or ErrConflict if expectedPrevHash does not match.
+func (s *Store) RotateUserPassword(ctx context.Context, userID, expectedPrevHash, newPasswordHash, newSessionHash string, newSessionExpiresAt time.Time) error {
+	if newSessionHash == "" {
+		return errors.New("newSessionHash is required")
+	}
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin rotate password tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?`,
+		newPasswordHash, userID, expectedPrevHash,
+	)
+	if err != nil {
+		return fmt.Errorf("rotate user password: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		var exists int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM users WHERE id = ?`, userID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("check user existence: %w", err)
+		}
+		return ErrConflict
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, userID); err != nil {
+		return fmt.Errorf("revoke sessions on password rotate: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO sessions(token_hash, user_id, expires_at, created_at) VALUES(?, ?, ?, ?)`,
+		newSessionHash, userID, formatTime(newSessionExpiresAt), formatTime(time.Now()),
+	); err != nil {
+		return fmt.Errorf("insert rotated session: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit password rotate: %w", err)
+	}
+	return nil
+}
+
 // CreateSession stores a hashed browser session token.
 func (s *Store) CreateSession(ctx context.Context, tokenHash, userID string, expiresAt time.Time) error {
 	_, err := s.writer.ExecContext(ctx,

@@ -60,6 +60,7 @@ services:
       A1CAM_LOG_LEVEL: "${A1CAM_LOG_LEVEL:-info}"
     volumes:
       - a1cam_data:/data/db
+      - a1cam_media:/data/media
       - a1cam_staging:/data/staging
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
@@ -100,4 +101,5 @@ volumes:
   caddy_data:
   caddy_config:
   a1cam_data:
+  a1cam_media:
   a1cam_staging:

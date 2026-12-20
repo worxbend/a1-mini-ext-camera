@@ -1,4 +1,4 @@
-import { createSignal } from "solid-js";
+import { createSignal, onSettled } from "solid-js";
 import { Show } from "@solidjs/web";
 import { api } from "../lib/api";
 import type { AWBMode, Camera, CameraControls, RotationDeg, TimelapseConfig } from "../types/protocol";
@@ -28,6 +28,16 @@ export function CameraSettingsDrawer(props: {
     return null;
   });
   const [saving, setSaving] = createSignal(false);
+
+  onSettled(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        props.onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
 
   const handleSave = async () => {
     setSaving(true);
@@ -92,11 +102,19 @@ export function CameraSettingsDrawer(props: {
   };
 
   return (
-    <div class="fixed inset-0 z-40 flex justify-end bg-black/60 backdrop-blur-xs">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="camera-settings-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) props.onClose();
+      }}
+      class="fixed inset-0 z-40 flex justify-end bg-black/60 backdrop-blur-xs"
+    >
       <div class="flex h-full w-full max-w-md flex-col border-l border-zinc-800 bg-zinc-900 p-5 text-sm shadow-2xl">
         <div class="flex items-center justify-between border-b border-zinc-800 pb-3">
           <div>
-            <h2 class="font-semibold text-zinc-100">Camera Controls</h2>
+            <h2 id="camera-settings-title" class="font-semibold text-zinc-100">Camera Controls</h2>
             <p class="text-xs text-zinc-400">{props.camera.name}</p>
           </div>
           <button

@@ -151,7 +151,7 @@ func TestSetRecordingValidationAndErrorPaths(t *testing.T) {
 
 	// Invalid stream paths rejected before network call.
 	client := NewClient("http://127.0.0.1:1", "tok")
-	for _, badPath := range []string{"", " ", "cam a1", "cam/a1", "../etc", "cam..a1"} {
+	for _, badPath := range []string{"", " ", ".", "..", "cam a1", "cam/a1", "../etc", "cam..a1", "cam?x=1", "cam#frag", "cam%2f1"} {
 		if err := client.SetRecording(context.Background(), badPath, true); err == nil {
 			t.Fatalf("expected invalid path %q to be rejected", badPath)
 		}
@@ -181,5 +181,37 @@ func TestSetRecordingValidationAndErrorPaths(t *testing.T) {
 	cancel()
 	if err := NewClient(errSrv.URL, "tok").SetRecording(cancelCtx, "cam_a1mini", true); err == nil {
 		t.Fatal("expected context cancellation error")
+	}
+}
+
+func TestSetRecordingPreservesAdd400WhenRetryPatchReturns404(t *testing.T) {
+	t.Parallel()
+
+	var patchHits, addHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v3/config/paths/patch/cam_a1mini":
+			patchHits.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("path not found"))
+		case "/v3/config/paths/add/cam_a1mini":
+			addHits.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("invalid record option"))
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	err := NewClient(srv.URL, "secret-tok").SetRecording(context.Background(), "cam_a1mini", true)
+	if err == nil {
+		t.Fatal("expected error from failed add + 404 retry patch")
+	}
+	if !strings.Contains(err.Error(), "400") || !strings.Contains(err.Error(), "invalid record option") {
+		t.Fatalf("expected original 400 add error preserved, got: %v", err)
+	}
+	if patchHits.Load() != 2 || addHits.Load() != 1 {
+		t.Fatalf("patch=%d add=%d, want 2 and 1", patchHits.Load(), addHits.Load())
 	}
 }

@@ -34,6 +34,7 @@ export interface AttachStreamPlayerOptions {
   /** Optional timing overrides (mainly for tests). */
   whepRetryMax?: number;
   whepRetryDelayMs?: number;
+  whepRequestTimeoutMs?: number;
   whepConnectTimeoutMs?: number;
   iceGatherTimeoutMs?: number;
   disconnectGraceMs?: number;
@@ -42,6 +43,8 @@ export interface AttachStreamPlayerOptions {
 
 /**
  * Extracts video bitrate, FPS, resolution, RTT, and packet loss from an RTCStatsReport.
+ * Prefers transport.selectedCandidatePairId, then selected/nominated pairs, before falling
+ * back to any succeeded candidate pair.
  */
 export function parseRtcStats(
   report: Iterable<unknown>,
@@ -51,20 +54,47 @@ export function parseRtcStats(
   let fps: number | null = null;
   let width: number | null = null;
   let height: number | null = null;
-  let rttMs: number | null = null;
   let packetLossPct: number | null = null;
   let nextSample: RtcStatsSample | undefined = prev;
 
-  const entries: Record<string, unknown>[] = [];
+  const entries: Array<{ id?: string; stat: Record<string, unknown> }> = [];
   for (const raw of report) {
     // Map/RTCStatsReport iteration yields [id, stat] pairs; plain arrays yield stat objects.
-    const item = Array.isArray(raw) ? raw[1] : raw;
-    if (item && typeof item === "object") {
-      entries.push(item as Record<string, unknown>);
+    if (Array.isArray(raw)) {
+      const [key, item] = raw;
+      if (item && typeof item === "object") {
+        const rec = item as Record<string, unknown>;
+        entries.push({
+          id: typeof key === "string" ? key : typeof rec.id === "string" ? rec.id : undefined,
+          stat: rec,
+        });
+      }
+    } else if (raw && typeof raw === "object") {
+      const rec = raw as Record<string, unknown>;
+      entries.push({
+        id: typeof rec.id === "string" ? rec.id : undefined,
+        stat: rec,
+      });
     }
   }
 
-  for (const stat of entries) {
+  let selectedPairId: string | null = null;
+  for (const { stat } of entries) {
+    if (
+      stat.type === "transport" &&
+      typeof stat.selectedCandidatePairId === "string" &&
+      stat.selectedCandidatePairId !== ""
+    ) {
+      selectedPairId = stat.selectedCandidatePairId;
+      break;
+    }
+  }
+
+  let transportPairRtt: number | null = null;
+  let activePairRtt: number | null = null;
+  let succeededPairRtt: number | null = null;
+
+  for (const { id, stat } of entries) {
     const type = stat.type;
     if (type === "inbound-rtp" && (stat.kind === "video" || stat.mediaType === "video")) {
       if (typeof stat.framesPerSecond === "number" && Number.isFinite(stat.framesPerSecond)) {
@@ -106,15 +136,25 @@ export function parseRtcStats(
           packetsLost: pktsLost,
         };
       }
-    } else if (
-      type === "candidate-pair" &&
-      (stat.state === "succeeded" || stat.nominated === true || stat.selected === true)
-    ) {
-      if (typeof stat.currentRoundTripTime === "number" && Number.isFinite(stat.currentRoundTripTime)) {
-        rttMs = Math.round(stat.currentRoundTripTime * 1000);
+    } else if (type === "candidate-pair") {
+      if (typeof stat.currentRoundTripTime !== "number" || !Number.isFinite(stat.currentRoundTripTime)) {
+        continue;
+      }
+      const rtt = Math.round(stat.currentRoundTripTime * 1000);
+      const statId = typeof stat.id === "string" ? stat.id : id;
+      if (selectedPairId && (id === selectedPairId || statId === selectedPairId)) {
+        transportPairRtt = rtt;
+      } else if (stat.selected === true || stat.nominated === true) {
+        if (activePairRtt === null || stat.selected === true) {
+          activePairRtt = rtt;
+        }
+      } else if (stat.state === "succeeded" && succeededPairRtt === null) {
+        succeededPairRtt = rtt;
       }
     }
   }
+
+  const rttMs = transportPairRtt ?? activePairRtt ?? succeededPairRtt;
 
   return {
     stats: { bitrateKbps, fps, width, height, rttMs, packetLossPct },
@@ -133,6 +173,7 @@ export function attachStreamPlayer(
 ): StreamPlayerHandle {
   const whepRetryMax = opts.whepRetryMax ?? 5;
   const whepRetryDelayMs = opts.whepRetryDelayMs ?? 600;
+  const whepRequestTimeoutMs = opts.whepRequestTimeoutMs ?? 8000;
   const whepConnectTimeoutMs = opts.whepConnectTimeoutMs ?? 5000;
   const iceGatherTimeoutMs = opts.iceGatherTimeoutMs ?? 1200;
   const disconnectGraceMs = opts.disconnectGraceMs ?? 3000;
@@ -146,6 +187,8 @@ export function attachStreamPlayer(
   let nativeHlsActive = false;
   let nativeHlsRefreshed = false;
   let sessionUrl: string | null = null;
+  let whepAbort: AbortController | null = null;
+  let whepReqTimer: number | null = null;
   let fallbackTimer: number | null = null;
   let disconnectTimer: number | null = null;
   let retryTimer: number | null = null;
@@ -155,6 +198,25 @@ export function attachStreamPlayer(
   const clearTimer = (id: number | null): null => {
     if (id !== null) window.clearTimeout(id);
     return null;
+  };
+
+  const deleteWhepSession = (target: string) => {
+    fetch(target, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${currentToken}` },
+    }).catch(() => {});
+  };
+
+  const canRetryColdWake = (attempt: number): boolean => {
+    if (stopped) return false;
+    const status = opts.getStreamStatus?.();
+    if (status === "idle" || status === "starting") {
+      return attempt < whepRetryMax;
+    }
+    if (status === "live") {
+      return attempt < Math.min(whepRetryMax, 2);
+    }
+    return false;
   };
 
   const stopStatsPolling = () => {
@@ -188,6 +250,12 @@ export function attachStreamPlayer(
   };
 
   const cleanupWebRTC = () => {
+    whepReqTimer = clearTimer(whepReqTimer);
+    if (whepAbort) {
+      const ac = whepAbort;
+      whepAbort = null;
+      ac.abort();
+    }
     fallbackTimer = clearTimer(fallbackTimer);
     disconnectTimer = clearTimer(disconnectTimer);
     retryTimer = clearTimer(retryTimer);
@@ -202,10 +270,7 @@ export function attachStreamPlayer(
     if (sessionUrl) {
       const target = sessionUrl;
       sessionUrl = null;
-      fetch(target, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${currentToken}` },
-      }).catch(() => {});
+      deleteWhepSession(target);
     }
   };
 
@@ -285,46 +350,72 @@ export function attachStreamPlayer(
     }
 
     opts.onTransport("connecting");
+    let conn: RTCPeerConnection | null = null;
+    let attemptAbort: AbortController | null = null;
+    let attemptReqTimer: number | null = null;
+    let pendingLocation: string | null = null;
+
+    const clearAttemptRequest = () => {
+      if (attemptReqTimer !== null) {
+        window.clearTimeout(attemptReqTimer);
+        if (whepReqTimer === attemptReqTimer) {
+          whepReqTimer = null;
+        }
+        attemptReqTimer = null;
+      }
+      if (attemptAbort && whepAbort === attemptAbort) {
+        whepAbort = null;
+      }
+    };
+
     try {
-      const conn = new RTCPeerConnection({
+      const peer = new RTCPeerConnection({
         iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
       });
-      pc = conn;
-      conn.addTransceiver("video", { direction: "recvonly" });
+      conn = peer;
+      pc = peer;
+      peer.addTransceiver("video", { direction: "recvonly" });
 
-      conn.ontrack = (ev) => {
-        if (stopped || pc !== conn) return;
+      peer.ontrack = (ev) => {
+        if (stopped || pc !== peer) return;
         const stream = ev.streams[0] ?? new MediaStream([ev.track]);
         video.srcObject = stream;
         video.play().catch(() => {});
       };
 
-      conn.onconnectionstatechange = () => {
-        if (pc !== conn || stopped) return;
-        if (conn.connectionState === "connected") {
+      peer.onconnectionstatechange = () => {
+        if (pc !== peer || stopped) return;
+        if (peer.connectionState === "connected") {
           fallbackTimer = clearTimer(fallbackTimer);
           disconnectTimer = clearTimer(disconnectTimer);
           opts.onTransport("webrtc");
-          startStatsPolling(conn);
-        } else if (conn.connectionState === "disconnected") {
+          startStatsPolling(peer);
+        } else if (peer.connectionState === "disconnected") {
           if (disconnectTimer === null) {
             disconnectTimer = window.setTimeout(() => {
               disconnectTimer = null;
-              if (!stopped && pc === conn && conn.connectionState !== "connected") {
+              if (!stopped && pc === peer && peer.connectionState !== "connected") {
                 void startLLHLS();
               }
             }, disconnectGraceMs);
           }
-        } else if (conn.connectionState === "failed") {
+        } else if (peer.connectionState === "failed") {
           void startLLHLS();
         }
       };
 
-      const offer = await conn.createOffer();
-      await conn.setLocalDescription(offer);
+      const offer = await peer.createOffer();
+      await peer.setLocalDescription(offer);
 
-      await waitIceGathering(conn, iceGatherTimeoutMs);
-      if (stopped || pc !== conn || !conn.localDescription) return;
+      await waitIceGathering(peer, iceGatherTimeoutMs);
+      if (stopped || pc !== peer || !peer.localDescription) return;
+
+      attemptAbort = new AbortController();
+      whepAbort = attemptAbort;
+      attemptReqTimer = window.setTimeout(() => {
+        attemptAbort?.abort();
+      }, whepRequestTimeoutMs);
+      whepReqTimer = attemptReqTimer;
 
       const res = await fetch(opts.whepUrl, {
         method: "POST",
@@ -332,13 +423,26 @@ export function attachStreamPlayer(
           "Content-Type": "application/sdp",
           Authorization: `Bearer ${currentToken}`,
         },
-        body: conn.localDescription.sdp,
+        body: peer.localDescription.sdp,
+        signal: attemptAbort.signal,
       });
 
+      const loc = res.ok ? res.headers.get("Location") : null;
+      pendingLocation = loc;
+
+      if (stopped || pc !== peer) {
+        clearAttemptRequest();
+        if (loc) {
+          pendingLocation = null;
+          deleteWhepSession(loc);
+        }
+        return;
+      }
+
       if (!res.ok) {
+        clearAttemptRequest();
         const retryableStatus = res.status === 404 || res.status === 502 || res.status === 503 || res.status === 504;
-        const waking = opts.getStreamStatus?.() === "starting";
-        if (retryableStatus && waking && attempt < whepRetryMax && !stopped) {
+        if (retryableStatus && canRetryColdWake(attempt)) {
           cleanupWebRTC();
           const delay = Math.min(2000, whepRetryDelayMs * (attempt + 1));
           retryTimer = window.setTimeout(() => {
@@ -351,21 +455,36 @@ export function attachStreamPlayer(
         return;
       }
 
-      sessionUrl = res.headers.get("Location");
       const answerSdp = await res.text();
-      if (stopped || pc !== conn) return;
+      clearAttemptRequest();
+
+      if (stopped || pc !== peer) {
+        if (loc) {
+          pendingLocation = null;
+          deleteWhepSession(loc);
+        }
+        return;
+      }
+
+      sessionUrl = loc;
+      pendingLocation = null;
 
       fallbackTimer = window.setTimeout(() => {
-        if (!stopped && pc === conn && conn.connectionState !== "connected") {
+        if (!stopped && pc === peer && peer.connectionState !== "connected") {
           void startLLHLS();
         }
       }, whepConnectTimeoutMs);
 
-      await conn.setRemoteDescription({ type: "answer", sdp: answerSdp });
+      await peer.setRemoteDescription({ type: "answer", sdp: answerSdp });
     } catch {
-      if (stopped) return;
-      const waking = opts.getStreamStatus?.() === "starting";
-      if (waking && attempt < whepRetryMax) {
+      clearAttemptRequest();
+      if (pendingLocation) {
+        const orphan = pendingLocation;
+        pendingLocation = null;
+        deleteWhepSession(orphan);
+      }
+      if (stopped || pc !== conn) return;
+      if (canRetryColdWake(attempt)) {
         cleanupWebRTC();
         const delay = Math.min(2000, whepRetryDelayMs * (attempt + 1));
         retryTimer = window.setTimeout(() => {

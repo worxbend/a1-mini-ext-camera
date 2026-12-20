@@ -1,21 +1,27 @@
 package httpapi
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
 	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/auth"
 	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/hub"
 	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/media"
+	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/storage"
 	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/store"
 	"github.com/worxbend/a1-mini-ext-camera/pkg/protocol"
+)
+
+const (
+	maxCameraNameRunes = 100
+	maxViewerIDLen     = 128
 )
 
 type cameraView struct {
@@ -32,6 +38,36 @@ func (s *Server) toCameraView(cam store.Camera) cameraView {
 	}
 }
 
+func validateCameraName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	n := utf8.RuneCountInString(name)
+	if n == 0 || n > maxCameraNameRunes {
+		return "", fmt.Errorf("camera name must be 1..%d characters", maxCameraNameRunes)
+	}
+	return name, nil
+}
+
+func validateViewerID(viewerID string) error {
+	if len(viewerID) > maxViewerIDLen {
+		return fmt.Errorf("viewer_id must be at most %d ASCII characters", maxViewerIDLen)
+	}
+	for i := 0; i < len(viewerID); i++ {
+		b := viewerID[i]
+		if b < 0x20 || b > 0x7e {
+			return errors.New("viewer_id must contain only printable ASCII characters")
+		}
+	}
+	return nil
+}
+
+func isDuplicateSlugError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "UNIQUE constraint failed") && strings.Contains(msg, "slug")
+}
+
 func (s *Server) handleListCameras(w http.ResponseWriter, r *http.Request) {
 	cams, err := s.deps.Store.ListCameras(r.Context())
 	if err != nil {
@@ -46,6 +82,8 @@ func (s *Server) handleListCameras(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateCamera(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+
 	var req struct {
 		Name string `json:"name"`
 		Slug string `json:"slug"`
@@ -53,9 +91,18 @@ func (s *Server) handleCreateCamera(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req, 16<<10) {
 		return
 	}
+	name, err := validateCameraName(req.Name)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	slug := strings.TrimSpace(req.Slug)
 	if slug == "" {
-		slug = store.NormalizeSlug(req.Name)
+		slug = store.NormalizeSlug(name)
+	}
+	if err := store.ValidateSlug(slug); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
 	}
 	plainToken, hash, err := auth.GenerateCameraToken()
 	if err != nil {
@@ -63,9 +110,14 @@ func (s *Server) handleCreateCamera(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cam, err := s.deps.Store.CreateCamera(r.Context(), req.Name, slug, hash)
+	cam, err := s.deps.Store.CreateCamera(r.Context(), name, slug, hash)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		if isDuplicateSlugError(err) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "camera slug already exists"})
+			return
+		}
+		s.deps.Logger.Error("create camera failed", "slug", slug, "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "create camera failed"})
 		return
 	}
 
@@ -111,8 +163,13 @@ func (s *Server) handlePatchCamera(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req, 32<<10) {
 		return
 	}
-	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
-		cam.Name = strings.TrimSpace(*req.Name)
+	if req.Name != nil {
+		name, nameErr := validateCameraName(*req.Name)
+		if nameErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": nameErr.Error()})
+			return
+		}
+		cam.Name = name
 	}
 	if req.Mode != nil {
 		if *req.Mode != protocol.StreamModeOnDemand && *req.Mode != protocol.StreamModeAlwaysOn {
@@ -126,7 +183,7 @@ func (s *Server) handlePatchCamera(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		cam.TimelapseConfig = *req.TimelapseConfig
+		cam.TimelapseConfig = req.TimelapseConfig.Normalize()
 	}
 
 	if err := s.deps.Store.UpdateCamera(r.Context(), cam); err != nil {
@@ -168,17 +225,45 @@ func (s *Server) handleDeleteCamera(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := s.deps.Store.DeleteCamera(r.Context(), id); errors.Is(err, store.ErrNotFound) {
+	residualKeys, err := s.deps.Store.DeleteCameraReturningMediaKeys(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "camera not found"})
 		return
-	} else if err != nil {
+	}
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "delete camera failed"})
 		return
 	}
+
+	// Sweep any residual objects inserted concurrently between DeleteCameraMedia and atomic DB delete.
+	if len(residualKeys) > 0 && s.deps.MediaStore != nil {
+		sweepCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+		defer cancel()
+		seen := make(map[string]struct{}, len(residualKeys)*2)
+		sweepKey := func(k string) {
+			if k == "" {
+				return
+			}
+			if _, ok := seen[k]; ok {
+				return
+			}
+			seen[k] = struct{}{}
+			if delErr := s.deps.MediaStore.Delete(sweepCtx, k); delErr != nil && !errors.Is(delErr, storage.ErrNotFound) {
+				s.deps.Logger.Warn("residual camera media delete failed", "camera", cam.Slug, "key", k, "error", delErr)
+			}
+		}
+		for _, rk := range residualKeys {
+			sweepKey(rk.ObjectKey)
+			sweepKey(rk.ThumbKey)
+		}
+	}
+
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleRotateCameraToken(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+
 	id := r.PathValue("id")
 	plain, hash, err := auth.GenerateCameraToken()
 	if err != nil {
@@ -202,6 +287,8 @@ func (s *Server) handleRotateCameraToken(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleWatchStart(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+
 	cam, err := s.deps.Store.GetCamera(r.Context(), r.PathValue("id"))
 	if errors.Is(err, store.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "camera not found"})
@@ -215,10 +302,15 @@ func (s *Server) handleWatchStart(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ViewerID string `json:"viewer_id"`
 	}
-	_ = decodeOptionalJSON(r, &req, 8<<10)
+	if !decodeOptionalJSON(w, r, &req, 8<<10) {
+		return
+	}
 	viewerID := strings.TrimSpace(req.ViewerID)
 	if viewerID == "" {
 		viewerID = uuid.NewString()
+	} else if err := validateViewerID(viewerID); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
 	}
 
 	playToken, online, startErr := s.deps.Hub.AcquireViewer(cam, viewerID, 45*time.Second)
@@ -293,7 +385,7 @@ func (s *Server) handleCameraControls(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		cam.Controls = *req.Controls
+		cam.Controls = req.Controls.Normalize()
 	}
 	if req.Mode != nil {
 		if *req.Mode != protocol.StreamModeOnDemand && *req.Mode != protocol.StreamModeAlwaysOn {
@@ -307,7 +399,7 @@ func (s *Server) handleCameraControls(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		cam.TimelapseConfig = *req.TimelapseConfig
+		cam.TimelapseConfig = req.TimelapseConfig.Normalize()
 	}
 
 	if err := s.deps.Store.UpdateCamera(r.Context(), cam); err != nil {
@@ -401,8 +493,7 @@ func (s *Server) handleStartTimelapse(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req protocol.StartTimelapseRequest
-	if err := decodeOptionalJSON(r, &req, 16<<10); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+	if !decodeOptionalJSON(w, r, &req, 16<<10) {
 		return
 	}
 	if err := req.Validate(); err != nil {
@@ -411,6 +502,10 @@ func (s *Server) handleStartTimelapse(w http.ResponseWriter, r *http.Request) {
 	}
 
 	status, err := s.deps.Media.StartManualTimelapse(r.Context(), cam, req)
+	if errors.Is(err, media.ErrTimelapseAlreadyActive) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to start timelapse"})
 		return
@@ -430,8 +525,7 @@ func (s *Server) handleStopTimelapse(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req protocol.StopTimelapseRequest
-	if err := decodeOptionalJSON(r, &req, 8<<10); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+	if !decodeOptionalJSON(w, r, &req, 8<<10) {
 		return
 	}
 
@@ -454,18 +548,4 @@ func (s *Server) handleStopTimelapse(w http.ResponseWriter, r *http.Request) {
 		resp["item"] = item
 	}
 	writeJSON(w, http.StatusOK, resp)
-}
-
-func decodeOptionalJSON(r *http.Request, dst any, maxBytes int64) error {
-	if r.Body == nil {
-		return nil
-	}
-	dec := json.NewDecoder(io.LimitReader(r.Body, maxBytes))
-	if err := dec.Decode(dst); err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		return err
-	}
-	return nil
 }

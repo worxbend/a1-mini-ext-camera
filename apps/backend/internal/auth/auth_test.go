@@ -227,6 +227,74 @@ func TestTokenManagerMediaMTXMatrixAndRevokeCamera(t *testing.T) {
 	}
 }
 
+func TestTokenManagerBoundedCapacityAndLRUEviction(t *testing.T) {
+	t.Parallel()
+
+	// 1. Burst minting beyond default hard cap (4096) keeps memory strictly bounded.
+	tmBurst := NewTokenManager("internal")
+	firstTok := tmBurst.MintPlaybackToken("cam-1", "cam_a1mini", time.Hour)
+	var lastTok string
+	for range maxScopedTokens + 500 {
+		lastTok = tmBurst.MintPlaybackToken("cam-1", "cam_a1mini", time.Hour)
+	}
+	if len(tmBurst.tokens) != maxScopedTokens || tmBurst.lru.Len() != maxScopedTokens {
+		t.Fatalf("token cap violated: map=%d lru=%d want=%d", len(tmBurst.tokens), tmBurst.lru.Len(), maxScopedTokens)
+	}
+	if tmBurst.ValidateMediaMTX(protocol.MediaMTXAuthRequest{Action: "read", Path: "cam_a1mini", Protocol: "webrtc", Token: firstTok}) {
+		t.Fatal("expected oldest untouched token to be evicted under burst")
+	}
+	if !tmBurst.ValidateMediaMTX(protocol.MediaMTXAuthRequest{Action: "read", Path: "cam_a1mini", Protocol: "webrtc", Token: lastTok}) {
+		t.Fatal("expected newest token to remain valid")
+	}
+
+	// 2. LRU ordering: validating an older token protects it over an untouched newer token.
+	tmLRU := NewTokenManager("internal")
+	tmLRU.maxTokens = 3
+	t1 := tmLRU.MintPlaybackToken("cam-1", "cam_a1", time.Hour)
+	t2 := tmLRU.MintPlaybackToken("cam-1", "cam_a1", time.Hour)
+	t3 := tmLRU.MintPlaybackToken("cam-1", "cam_a1", time.Hour)
+	// Touch t1 so t2 becomes the LRU entry.
+	if !tmLRU.ValidateMediaMTX(protocol.MediaMTXAuthRequest{Action: "read", Path: "cam_a1", Protocol: "webrtc", Token: t1}) {
+		t.Fatal("expected t1 valid before eviction")
+	}
+	t4 := tmLRU.MintPlaybackToken("cam-1", "cam_a1", time.Hour)
+	if len(tmLRU.tokens) != 3 || tmLRU.lru.Len() != 3 {
+		t.Fatalf("expected map/lru len 3, got %d/%d", len(tmLRU.tokens), tmLRU.lru.Len())
+	}
+	if tmLRU.ValidateMediaMTX(protocol.MediaMTXAuthRequest{Action: "read", Path: "cam_a1", Protocol: "webrtc", Token: t2}) {
+		t.Fatal("expected LRU token t2 to be evicted")
+	}
+	for name, tok := range map[string]string{"t1": t1, "t3": t3, "t4": t4} {
+		if !tmLRU.ValidateMediaMTX(protocol.MediaMTXAuthRequest{Action: "read", Path: "cam_a1", Protocol: "webrtc", Token: tok}) {
+			t.Fatalf("expected %s to remain valid", name)
+		}
+	}
+
+	// 3. Expired tokens are pruned before evicting live tokens.
+	tmExp := NewTokenManager("internal")
+	tmExp.maxTokens = 3
+	liveOldest := tmExp.MintPlaybackToken("cam-1", "cam_a1", time.Hour)
+	_ = tmExp.MintPlaybackToken("cam-1", "cam_a1", -time.Second) // expired
+	_ = tmExp.MintPlaybackToken("cam-1", "cam_a1", -time.Second) // expired
+	liveNewest := tmExp.MintPlaybackToken("cam-1", "cam_a1", time.Hour)
+	if len(tmExp.tokens) != 2 || tmExp.lru.Len() != 2 {
+		t.Fatalf("expected expired tokens pruned leaving 2 live tokens, got map=%d lru=%d", len(tmExp.tokens), tmExp.lru.Len())
+	}
+	if !tmExp.ValidateMediaMTX(protocol.MediaMTXAuthRequest{Action: "read", Path: "cam_a1", Protocol: "webrtc", Token: liveOldest}) {
+		t.Fatal("expected liveOldest preserved after expired tokens were pruned")
+	}
+	if !tmExp.ValidateMediaMTX(protocol.MediaMTXAuthRequest{Action: "read", Path: "cam_a1", Protocol: "webrtc", Token: liveNewest}) {
+		t.Fatal("expected liveNewest valid")
+	}
+
+	// 4. Explicit Prune keeps map and LRU list consistent.
+	_ = tmExp.MintPlaybackToken("cam-1", "cam_a1", -time.Second)
+	tmExp.Prune()
+	if len(tmExp.tokens) != 2 || tmExp.lru.Len() != 2 {
+		t.Fatalf("expected Prune to remove expired entry cleanly, got map=%d lru=%d", len(tmExp.tokens), tmExp.lru.Len())
+	}
+}
+
 func TestConfigTrustedProxies(t *testing.T) {
 	t.Parallel()
 

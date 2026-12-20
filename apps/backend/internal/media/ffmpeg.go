@@ -17,6 +17,9 @@ import (
 const (
 	rtspRWTimeoutMicros    = "10000000" // 10 seconds
 	maxRTSPSnapshotTimeout = 15 * time.Second
+	maxThumbnailTimeout    = 30 * time.Second
+	maxRotateMetaTimeout   = 2 * time.Minute
+	maxAssembleTimeout     = 15 * time.Minute
 )
 
 var urlUserInfoPattern = regexp.MustCompile(`(?i)\b(rtsps?|https?)://[^\s@/]+@`)
@@ -52,13 +55,29 @@ func NewFFmpeg(bin string, redactTokens ...string) *FFmpeg {
 	}
 }
 
-func (f *FFmpeg) ExtractRTSPFrame(ctx context.Context, rtspURL string) ([]byte, error) {
-	callCtx := ctx
-	var cancel context.CancelFunc
-	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > maxRTSPSnapshotTimeout {
-		callCtx, cancel = context.WithTimeout(ctx, maxRTSPSnapshotTimeout)
-		defer cancel()
+func withFallbackTimeout(ctx context.Context, maxTimeout time.Duration) (context.Context, context.CancelFunc) {
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= maxTimeout {
+		return ctx, func() {}
 	}
+	return context.WithTimeout(ctx, maxTimeout)
+}
+
+// displayRotationCCW converts clockwise display rotation (90 or 270) to FFmpeg's
+// counter-clockwise -display_rotation angle (-90 or 90).
+func displayRotationCCW(displayRotateDeg int) (int, error) {
+	switch displayRotateDeg {
+	case 90:
+		return -90, nil
+	case 270:
+		return 90, nil
+	default:
+		return 0, fmt.Errorf("invalid display rotation %d (expected 90 or 270)", displayRotateDeg)
+	}
+}
+
+func (f *FFmpeg) ExtractRTSPFrame(ctx context.Context, rtspURL string) ([]byte, error) {
+	callCtx, cancel := withFallbackTimeout(ctx, maxRTSPSnapshotTimeout)
+	defer cancel()
 
 	cmd := exec.CommandContext(callCtx, f.Bin,
 		"-hide_banner", "-loglevel", "error",
@@ -85,7 +104,10 @@ func (f *FFmpeg) ExtractRTSPFrame(ctx context.Context, rtspURL string) ([]byte, 
 }
 
 func (f *FFmpeg) GenerateThumbnail(ctx context.Context, inputPath, outputPath string) error {
-	cmd := exec.CommandContext(ctx, f.Bin,
+	callCtx, cancel := withFallbackTimeout(ctx, maxThumbnailTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(callCtx, f.Bin,
 		"-hide_banner", "-loglevel", "error", "-y",
 		"-i", inputPath,
 		"-frames:v", "1",
@@ -106,8 +128,15 @@ func (f *FFmpeg) AssembleTimelapse(ctx context.Context, framesDir, outputPath st
 		fps = 24
 	}
 	pattern := filepath.Join(framesDir, "frame_%06d.jpg")
-	args := []string{
-		"-hide_banner", "-loglevel", "error", "-y",
+	args := []string{"-hide_banner", "-loglevel", "error", "-y"}
+	if displayRotateDeg != 0 {
+		ccw, err := displayRotationCCW(displayRotateDeg)
+		if err != nil {
+			return err
+		}
+		args = append(args, "-noautorotate", "-display_rotation:v:0", strconv.Itoa(ccw))
+	}
+	args = append(args,
 		"-framerate", strconv.Itoa(fps),
 		"-i", pattern,
 		"-c:v", "libx264",
@@ -115,13 +144,13 @@ func (f *FFmpeg) AssembleTimelapse(ctx context.Context, framesDir, outputPath st
 		"-movflags", "+faststart",
 		"-preset", "veryfast",
 		"-crf", "23",
-	}
-	if displayRotateDeg == 90 || displayRotateDeg == 270 {
-		args = append(args, "-metadata:s:v:0", fmt.Sprintf("rotate=%d", displayRotateDeg))
-	}
-	args = append(args, outputPath)
+		outputPath,
+	)
 
-	cmd := exec.CommandContext(ctx, f.Bin, args...)
+	callCtx, cancel := withFallbackTimeout(ctx, maxAssembleTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(callCtx, f.Bin, args...)
 	var errBuf bytes.Buffer
 	cmd.Stderr = &errBuf
 	if err := cmd.Run(); err != nil {
@@ -131,12 +160,19 @@ func (f *FFmpeg) AssembleTimelapse(ctx context.Context, framesDir, outputPath st
 }
 
 func (f *FFmpeg) ApplyRotationMetadata(ctx context.Context, inputPath, outputPath string, displayRotateDeg int) error {
-	cmd := exec.CommandContext(ctx, f.Bin,
+	ccw, err := displayRotationCCW(displayRotateDeg)
+	if err != nil {
+		return err
+	}
+	callCtx, cancel := withFallbackTimeout(ctx, maxRotateMetaTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(callCtx, f.Bin,
 		"-hide_banner", "-loglevel", "error", "-y",
+		"-display_rotation:v:0", strconv.Itoa(ccw),
 		"-i", inputPath,
 		"-c", "copy",
 		"-movflags", "+faststart",
-		"-metadata:s:v:0", fmt.Sprintf("rotate=%d", displayRotateDeg),
 		outputPath,
 	)
 	var errBuf bytes.Buffer

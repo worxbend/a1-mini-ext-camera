@@ -24,6 +24,9 @@ import (
 // ErrNoActiveTimelapse is returned when stopping a timelapse for a camera with no active job.
 var ErrNoActiveTimelapse = errors.New("no active timelapse for camera")
 
+// ErrTimelapseAlreadyActive is returned when starting a manual timelapse while a job is already active.
+var ErrTimelapseAlreadyActive = errors.New("timelapse already active for camera")
+
 type timelapseMeta struct {
 	JobID       string    `json:"job_id"`
 	CameraID    string    `json:"camera_id"`
@@ -62,6 +65,7 @@ func (j *timelapseJob) statusSnapshot() protocol.TimelapseStatus {
 		JobID:       j.id,
 		SubtaskName: j.title,
 		TriggerMode: j.triggerMode,
+		IntervalSec: j.intervalSec,
 		FrameCount:  j.frameCount,
 		LastLayer:   j.lastLayer,
 		OutputFPS:   j.outputFPS,
@@ -88,10 +92,18 @@ func (m *Manager) ActiveTimelapse(camID string) *protocol.TimelapseStatus {
 }
 
 // StartManualTimelapse starts an operator-initiated timelapse job for cam.
+// Returns ErrTimelapseAlreadyActive if a job is already running for cam.ID.
 func (m *Manager) StartManualTimelapse(_ context.Context, cam store.Camera, req protocol.StartTimelapseRequest) (protocol.TimelapseStatus, error) {
 	if err := req.Validate(); err != nil {
 		return protocol.TimelapseStatus{}, err
 	}
+	m.mu.Lock()
+	_, exists := m.activeJobs[cam.ID]
+	m.mu.Unlock()
+	if exists {
+		return protocol.TimelapseStatus{}, ErrTimelapseAlreadyActive
+	}
+
 	triggerMode := req.TriggerMode
 	if triggerMode == "" {
 		triggerMode = "interval"
@@ -104,7 +116,7 @@ func (m *Manager) StartManualTimelapse(_ context.Context, cam store.Camera, req 
 	if outputFPS == 0 {
 		outputFPS = cam.TimelapseConfig.OutputFPS
 	}
-	job, err := m.startTimelapseJob(cam, req.Title, triggerMode, intervalSec, outputFPS, true)
+	job, err := m.startTimelapseJob(cam, req.Title, triggerMode, intervalSec, outputFPS, true, true)
 	if err != nil {
 		return protocol.TimelapseStatus{}, err
 	}
@@ -153,15 +165,34 @@ func (m *Manager) AbortCameraTimelapse(camID string) {
 	})
 }
 
-// HandlePrintEvent drives automatic hybrid timelapses from Bambu Lab A1 mini lifecycle events.
+// HandlePrintEvent drives automatic hybrid timelapses from Bambu Lab A1 mini lifecycle events
+// while preserving manual jobs and pause/resume continuity.
 func (m *Manager) HandlePrintEvent(ctx context.Context, ev hub.PrintEvent) {
 	cam := ev.Camera
-	if !cam.TimelapseConfig.Enabled {
-		return
+
+	m.mu.Lock()
+	existing, hasActive := m.activeJobs[cam.ID]
+	var existingManual bool
+	var existingTitle, existingTriggerMode, existingJobID string
+	if hasActive {
+		existingManual = existing.manual
+		existingTitle = existing.title
+		existingTriggerMode = existing.triggerMode
+		existingJobID = existing.id
 	}
+	m.mu.Unlock()
 
 	switch ev.Kind {
 	case hub.PrintStarted:
+		if hasActive {
+			sub := strings.TrimSpace(ev.State.SubtaskName)
+			if existingManual || ev.Prev.GCodeState == "PAUSE" || (sub != "" && sub == existingTitle) {
+				return
+			}
+		}
+		if !cam.TimelapseConfig.Enabled {
+			return
+		}
 		_, _ = m.startTimelapseJob(
 			cam,
 			ev.State.SubtaskName,
@@ -169,15 +200,30 @@ func (m *Manager) HandlePrintEvent(ctx context.Context, ev hub.PrintEvent) {
 			cam.TimelapseConfig.IntervalSec,
 			cam.TimelapseConfig.OutputFPS,
 			false,
+			false,
 		)
+
 	case hub.LayerAdvanced:
+		if hasActive {
+			if existingTriggerMode == "layer" || existingTriggerMode == "both" {
+				m.captureTimelapseForJob(ctx, cam, existingJobID, ev.State.LayerNum)
+			}
+			return
+		}
+		if !cam.TimelapseConfig.Enabled {
+			return
+		}
 		mode := cam.TimelapseConfig.Normalize().TriggerMode
 		if mode == "interval" {
 			return
 		}
 		m.captureTimelapseTick(ctx, cam, ev.State.LayerNum)
+
 	case hub.PrintFinished, hub.PrintFailed:
-		_, _ = m.finishTimelapseJob(ctx, cam, string(ev.Kind))
+		if !hasActive || existingManual {
+			return
+		}
+		m.finishTimelapseJobAsync(cam, string(ev.Kind))
 	}
 }
 
@@ -201,7 +247,7 @@ func clampOutputFPS(fps int) int {
 	return fps
 }
 
-func (m *Manager) startTimelapseJob(cam store.Camera, subtask, triggerMode string, intervalSec, outputFPS int, manual bool) (*timelapseJob, error) {
+func (m *Manager) startTimelapseJob(cam store.Camera, subtask, triggerMode string, intervalSec, outputFPS int, manual bool, rejectIfActive bool) (*timelapseJob, error) {
 	jobID := uuid.NewString()
 	framesDir := filepath.Join(m.stagingDir, "timelapses", jobID)
 	if err := os.MkdirAll(framesDir, 0o750); err != nil {
@@ -260,10 +306,15 @@ func (m *Manager) startTimelapseJob(cam store.Camera, subtask, triggerMode strin
 
 	m.mu.Lock()
 	if old, exists := m.activeJobs[cam.ID]; exists {
+		if rejectIfActive {
+			m.mu.Unlock()
+			_ = os.RemoveAll(framesDir)
+			return nil, ErrTimelapseAlreadyActive
+		}
 		superseded = old
 	}
 	if (triggerMode == "interval" || triggerMode == "both") && !m.shuttingDown {
-		tickCtx, job.cancel = context.WithCancel(context.Background())
+		tickCtx, job.cancel = context.WithCancel(m.workCtx)
 		m.wg.Add(1)
 		startTicker = true
 	}
@@ -337,6 +388,7 @@ func (m *Manager) captureTimelapseTick(ctx context.Context, cam store.Camera, la
 			cam.TimelapseConfig.TriggerMode,
 			cam.TimelapseConfig.IntervalSec,
 			cam.TimelapseConfig.OutputFPS,
+			false,
 			false,
 		)
 		if err != nil || job == nil {
@@ -417,23 +469,89 @@ func (m *Manager) stageTimelapseFrame(cam store.Camera, jobID string, layerNum i
 	return nil
 }
 
+// finishTimelapseJobAsync detaches and cancels the active automatic job synchronously so subsequent
+// print events observe clean state, then runs FFmpeg assembly & upload asynchronously on m.workCtx.
+func (m *Manager) finishTimelapseJobAsync(cam store.Camera, outcome string) {
+	m.mu.Lock()
+	job, ok := m.activeJobs[cam.ID]
+	if !ok || job.manual {
+		m.mu.Unlock()
+		return
+	}
+	delete(m.activeJobs, cam.ID)
+	canRun := !m.shuttingDown
+	claimed := false
+	if canRun {
+		m.wg.Add(1)
+		if !m.uploadingFiles[job.framesDir] {
+			m.uploadingFiles[job.framesDir] = true
+			claimed = true
+		}
+	}
+	m.mu.Unlock()
+
+	if job.cancel != nil {
+		job.cancel()
+	}
+
+	m.broadcastTimelapseStatus(protocol.TimelapseStatus{
+		CameraID: cam.ID,
+		Active:   false,
+	})
+
+	if !canRun {
+		return
+	}
+	if !claimed {
+		m.wg.Done()
+		return
+	}
+
+	go func() {
+		defer m.wg.Done()
+		defer m.releaseUpload(job.framesDir)
+
+		job.writeMu.Lock()
+		frameCount := job.frameCount
+		framesDir := job.framesDir
+		title := job.title
+		fps := job.outputFPS
+		job.writeMu.Unlock()
+
+		if frameCount < 2 {
+			m.logger.Info("skipping timelapse assembly (fewer than 2 frames)", "camera", cam.Slug, "frames", frameCount)
+			_ = os.RemoveAll(framesDir)
+			return
+		}
+		_, _ = m.assembleAndStoreTimelapse(m.workCtx, cam, framesDir, title, outcome, frameCount, fps)
+	}()
+}
+
 func (m *Manager) finishTimelapseJob(ctx context.Context, cam store.Camera, outcome string) (*store.MediaItem, error) {
 	m.mu.Lock()
 	job, ok := m.activeJobs[cam.ID]
-	if ok {
-		delete(m.activeJobs, cam.ID)
+	if !ok {
+		m.mu.Unlock()
+		return nil, nil
 	}
+	delete(m.activeJobs, cam.ID)
 	tracked := false
-	if ok && !m.shuttingDown {
+	if !m.shuttingDown {
 		m.wg.Add(1)
 		tracked = true
 	}
-	m.mu.Unlock()
-	if !ok {
-		return nil, nil
+	claimed := false
+	if !m.uploadingFiles[job.framesDir] {
+		m.uploadingFiles[job.framesDir] = true
+		claimed = true
 	}
+	m.mu.Unlock()
+
 	if tracked {
 		defer m.wg.Done()
+	}
+	if claimed {
+		defer m.releaseUpload(job.framesDir)
 	}
 
 	if job.cancel != nil {
@@ -444,6 +562,10 @@ func (m *Manager) finishTimelapseJob(ctx context.Context, cam store.Camera, outc
 		CameraID: cam.ID,
 		Active:   false,
 	})
+
+	if !claimed {
+		return nil, nil
+	}
 
 	// Wait for any in-flight atomic frame write to complete before reading final count.
 	job.writeMu.Lock()
@@ -508,12 +630,29 @@ func (m *Manager) assembleAndStoreTimelapse(
 	}
 	_ = mp4File.Close()
 
-	// Upload final frame as poster thumbnail (2nd and final OCI PUT for the whole timelapse).
+	// Generate compact upright poster thumbnail from assembled MP4 (honoring Display Matrix),
+	// falling back to last raw frame only if thumbnail generation fails (2nd and final OCI PUT).
 	thumbKey := ""
-	lastFramePath := filepath.Join(framesDir, fmt.Sprintf("frame_%06d.jpg", frameCount))
-	if posterBytes, err := os.ReadFile(lastFramePath); err == nil && len(posterBytes) > 0 {
-		if tk, err := storage.BuildObjectKey(m.keyPrefix, cam.Slug, storage.MediaKindTimelapses, now, id+".jpg"); err == nil {
-			if err := m.mediaStore.Put(ctx, tk, bytes.NewReader(posterBytes), int64(len(posterBytes)), "image/jpeg"); err == nil {
+	thumbTmp := filepath.Join(tmpDir, fmt.Sprintf("timelapse-thumb-%s.jpg", id))
+	defer func() { _ = os.Remove(thumbTmp) }()
+
+	var posterBytes []byte
+	if err := m.transcoder.GenerateThumbnail(ctx, outMP4, thumbTmp); err == nil {
+		if b, readErr := os.ReadFile(thumbTmp); readErr == nil && len(b) > 0 {
+			posterBytes = b
+		}
+	} else {
+		m.logger.Warn("generate timelapse thumbnail failed; falling back to last frame", "camera", cam.Slug, "error", err)
+	}
+	if len(posterBytes) == 0 {
+		lastFramePath := filepath.Join(framesDir, fmt.Sprintf("frame_%06d.jpg", frameCount))
+		if b, readErr := os.ReadFile(lastFramePath); readErr == nil && len(b) > 0 {
+			posterBytes = b
+		}
+	}
+	if len(posterBytes) > 0 {
+		if tk, tkErr := storage.BuildObjectKey(m.keyPrefix, cam.Slug, storage.MediaKindTimelapses, now, id+".jpg"); tkErr == nil {
+			if putErr := m.mediaStore.Put(ctx, tk, bytes.NewReader(posterBytes), int64(len(posterBytes)), "image/jpeg"); putErr == nil {
 				thumbKey = tk
 			}
 		}
@@ -540,10 +679,8 @@ func (m *Manager) assembleAndStoreTimelapse(
 		CreatedAt:   now,
 	})
 	if err != nil {
-		_ = m.mediaStore.Delete(ctx, objKey)
-		if thumbKey != "" {
-			_ = m.mediaStore.Delete(ctx, thumbKey)
-		}
+		m.rollbackDeleteObject(ctx, objKey)
+		m.rollbackDeleteObject(ctx, thumbKey)
 		return nil, err
 	}
 
@@ -562,6 +699,10 @@ func (m *Manager) assembleAndStoreTimelapse(
 
 // ReconcileOrphanedTimelapses recovers staged timelapse directories left on disk after a crash or upload failure.
 func (m *Manager) ReconcileOrphanedTimelapses(ctx context.Context) {
+	m.reconcileOrphanedTimelapses(ctx, ctx)
+}
+
+func (m *Manager) reconcileOrphanedTimelapses(loopCtx, workCtx context.Context) {
 	tlRoot := filepath.Join(m.stagingDir, "timelapses")
 	entries, err := os.ReadDir(tlRoot)
 	if err != nil {
@@ -569,64 +710,72 @@ func (m *Manager) ReconcileOrphanedTimelapses(ctx context.Context) {
 	}
 
 	for _, entry := range entries {
-		if ctx.Err() != nil {
+		if loopCtx.Err() != nil {
 			return
 		}
 		if !entry.IsDir() {
 			continue
 		}
 		jobID := entry.Name()
-		if m.isJobActive(jobID) {
-			continue
-		}
-
 		framesDir := filepath.Join(tlRoot, jobID)
-		metaBytes, err := os.ReadFile(filepath.Join(framesDir, "meta.json"))
-		if err != nil {
-			_ = os.RemoveAll(framesDir)
+		if !m.claimOrphanTimelapse(jobID, framesDir) {
 			continue
 		}
-		var meta timelapseMeta
-		if err := json.Unmarshal(metaBytes, &meta); err != nil || meta.CameraID == "" {
-			_ = os.RemoveAll(framesDir)
-			continue
-		}
-
-		cam, err := m.store.GetCamera(ctx, meta.CameraID)
-		if errors.Is(err, store.ErrNotFound) {
-			_ = os.RemoveAll(framesDir)
-			continue
-		}
-		if err != nil {
-			continue
-		}
-
-		frameCount := countStagedFrames(framesDir)
-		if frameCount < 2 {
-			_ = os.RemoveAll(framesDir)
-			continue
-		}
-
-		if !m.beginWork() {
-			return
-		}
-		_, err = m.assembleAndStoreTimelapse(ctx, cam, framesDir, meta.Title, "recovered", frameCount, meta.OutputFPS)
-		m.wg.Done()
-		if err != nil {
-			m.logger.Warn("reconcile orphaned timelapse failed; will retry next startup", "job_id", jobID, "error", err)
-		}
+		m.reconcileOneOrphanTimelapse(workCtx, jobID, framesDir)
+		m.releaseUpload(framesDir)
 	}
 }
 
-func (m *Manager) isJobActive(jobID string) bool {
+func (m *Manager) claimOrphanTimelapse(jobID, framesDir string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, job := range m.activeJobs {
 		if job.id == jobID {
-			return true
+			return false
 		}
 	}
-	return false
+	if m.uploadingFiles[framesDir] {
+		return false
+	}
+	m.uploadingFiles[framesDir] = true
+	return true
+}
+
+func (m *Manager) reconcileOneOrphanTimelapse(ctx context.Context, jobID, framesDir string) {
+	metaBytes, err := os.ReadFile(filepath.Join(framesDir, "meta.json"))
+	if err != nil {
+		_ = os.RemoveAll(framesDir)
+		return
+	}
+	var meta timelapseMeta
+	if err := json.Unmarshal(metaBytes, &meta); err != nil || meta.CameraID == "" {
+		_ = os.RemoveAll(framesDir)
+		return
+	}
+
+	cam, err := m.store.GetCamera(ctx, meta.CameraID)
+	if errors.Is(err, store.ErrNotFound) {
+		_ = os.RemoveAll(framesDir)
+		return
+	}
+	if err != nil {
+		return
+	}
+
+	frameCount := countStagedFrames(framesDir)
+	if frameCount < 2 {
+		_ = os.RemoveAll(framesDir)
+		return
+	}
+
+	if !m.beginWork() {
+		return
+	}
+	_, err = m.assembleAndStoreTimelapse(ctx, cam, framesDir, meta.Title, "recovered", frameCount, meta.OutputFPS)
+	m.wg.Done()
+	if err != nil {
+		m.logger.Warn("reconcile orphaned timelapse failed; will retry", "job_id", jobID, "error", err)
+	}
 }
 
 func countStagedFrames(framesDir string) int {

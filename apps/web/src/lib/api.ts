@@ -1,18 +1,21 @@
 import type {
   AlertChannel,
-  AlertChannelKind,
   AlertEvent,
   AlertRule,
   AlertRuleKey,
   AuthUser,
   BackendInfo,
   Camera,
-  CameraControls,
+  ChangePasswordRequest,
+  CreateAlertChannelRequest,
   MediaItem,
   MediaListResponse,
-  StreamMode,
-  TimelapseConfig,
+  StartTimelapseRequest,
+  StopTimelapseRequest,
   TimelapseStatus,
+  UpdateAlertChannelRequest,
+  UpdateAlertRuleRequest,
+  UpdateCameraControlsRequest,
   WatchResponse,
 } from "../types/protocol";
 
@@ -22,6 +25,23 @@ export class ApiError extends Error {
     super(message);
     this.status = status;
   }
+}
+
+type UnauthorizedHandler = () => void;
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
+  unauthorizedHandler = handler;
+}
+
+function shouldNotifyUnauthorized(path: string, msg: string): boolean {
+  if (path === "/api/v1/auth/login" || path === "/api/v1/auth/me") {
+    return false;
+  }
+  if (path === "/api/v1/auth/password" && msg.toLowerCase().includes("current password")) {
+    return false;
+  }
+  return true;
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -50,6 +70,9 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       typeof data === "object" && data !== null && "error" in data && typeof (data as { error: unknown }).error === "string"
         ? (data as { error: string }).error
         : `HTTP ${res.status}`;
+    if (res.status === 401 && shouldNotifyUnauthorized(path, msg)) {
+      unauthorizedHandler?.();
+    }
     throw new ApiError(res.status, msg);
   }
   return data as T;
@@ -65,11 +88,16 @@ export const api = {
       body: JSON.stringify({ username, password }),
     }),
   logout: () => request<void>("/api/v1/auth/logout", { method: "POST" }),
-  changePassword: (currentPassword: string, newPassword: string) =>
-    request<{ status: string }>("/api/v1/auth/password", {
+  changePassword: (currentPassword: string, newPassword: string) => {
+    const body: ChangePasswordRequest = {
+      current_password: currentPassword,
+      new_password: newPassword,
+    };
+    return request<{ status: string }>("/api/v1/auth/password", {
       method: "POST",
-      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
-    }),
+      body: JSON.stringify(body),
+    });
+  },
 
   listCameras: () => request<{ cameras: Camera[] }>("/api/v1/cameras"),
   createCamera: (name: string, slug: string) =>
@@ -91,15 +119,7 @@ export const api = {
       method: "DELETE",
     }),
 
-  updateControls: (
-    id: string,
-    payload: {
-      preset?: string;
-      controls?: CameraControls;
-      mode?: StreamMode;
-      timelapse_config?: TimelapseConfig;
-    },
-  ) =>
+  updateControls: (id: string, payload: UpdateCameraControlsRequest) =>
     request<{ camera: Camera }>(`/api/v1/cameras/${encodeURIComponent(id)}/controls`, {
       method: "POST",
       body: JSON.stringify(payload),
@@ -119,21 +139,13 @@ export const api = {
       { method: "POST" },
     ),
 
-  startTimelapse: (
-    id: string,
-    payload?: {
-      title?: string;
-      trigger_mode?: TimelapseConfig["trigger_mode"];
-      interval_sec?: number;
-      output_fps?: number;
-    },
-  ) =>
+  startTimelapse: (id: string, payload?: StartTimelapseRequest) =>
     request<{ timelapse: TimelapseStatus }>(`/api/v1/cameras/${encodeURIComponent(id)}/timelapse/start`, {
       method: "POST",
       body: JSON.stringify(payload ?? {}),
     }),
 
-  stopTimelapse: (id: string, payload?: { discard?: boolean }) =>
+  stopTimelapse: (id: string, payload?: StopTimelapseRequest) =>
     request<{ status: string; item?: MediaItem }>(`/api/v1/cameras/${encodeURIComponent(id)}/timelapse/stop`, {
       method: "POST",
       body: JSON.stringify(payload ?? {}),
@@ -157,20 +169,12 @@ export const api = {
   triggerBackup: () => request<{ status: string }>("/api/v1/admin/backup", { method: "POST" }),
 
   listAlertChannels: () => request<{ channels: AlertChannel[] }>("/api/v1/alerts/channels"),
-  createAlertChannel: (payload: {
-    kind: AlertChannelKind;
-    name: string;
-    config: Record<string, unknown>;
-    enabled: boolean;
-  }) =>
+  createAlertChannel: (payload: CreateAlertChannelRequest) =>
     request<{ channel: AlertChannel }>("/api/v1/alerts/channels", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  updateAlertChannel: (
-    id: string,
-    payload: { name?: string; config?: Record<string, unknown>; enabled?: boolean },
-  ) =>
+  updateAlertChannel: (id: string, payload: UpdateAlertChannelRequest) =>
     request<{ channel: AlertChannel }>(`/api/v1/alerts/channels/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify(payload),
@@ -181,10 +185,7 @@ export const api = {
     request<{ status: string }>(`/api/v1/alerts/channels/${encodeURIComponent(id)}/test`, { method: "POST" }),
 
   listAlertRules: () => request<{ rules: AlertRule[] }>("/api/v1/alerts/rules"),
-  updateAlertRule: (
-    ruleKey: AlertRuleKey,
-    payload: { enabled?: boolean; threshold_value?: number; cooldown_sec?: number },
-  ) =>
+  updateAlertRule: (ruleKey: AlertRuleKey, payload: UpdateAlertRuleRequest) =>
     request<{ rule: AlertRule }>(`/api/v1/alerts/rules/${encodeURIComponent(ruleKey)}`, {
       method: "PATCH",
       body: JSON.stringify(payload),

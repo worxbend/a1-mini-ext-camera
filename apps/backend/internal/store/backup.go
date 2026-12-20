@@ -14,6 +14,8 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+const defaultMaxRestoreBytes int64 = 512 << 20 // 512 MiB cap against decompression bombs
+
 var sqliteFileHeader = []byte("SQLite format 3\x00")
 
 // BackupZstd writes a consistent SQLite snapshot via VACUUM INTO and atomically compresses it with zstd.
@@ -23,20 +25,19 @@ func (s *Store) BackupZstd(ctx context.Context, dstPath string) (int64, error) {
 		return 0, fmt.Errorf("create backup dir: %w", err)
 	}
 
-	// Reserve a unique temp path in dstDir; VACUUM INTO requires the destination file not exist yet.
-	rawFile, err := os.CreateTemp(dstDir, ".backup-raw-*.sqlite")
+	// Stage the plaintext SQLite snapshot inside a private 0700 temp directory to avoid
+	// umask-dependent world-readable exposure and TOCTOU races.
+	rawDir, err := os.MkdirTemp(dstDir, ".backup-raw-*")
 	if err != nil {
-		return 0, fmt.Errorf("create raw backup temp path: %w", err)
+		return 0, fmt.Errorf("create raw backup temp dir: %w", err)
 	}
-	rawTmp := rawFile.Name()
-	_ = rawFile.Close()
-	if err := os.Remove(rawTmp); err != nil {
-		return 0, fmt.Errorf("prepare raw backup temp path: %w", err)
+	defer func() { _ = os.RemoveAll(rawDir) }()
+	if err := os.Chmod(rawDir, 0o700); err != nil {
+		return 0, fmt.Errorf("chmod raw backup temp dir: %w", err)
 	}
-	defer func() { _ = os.Remove(rawTmp) }()
+	rawTmp := filepath.Join(rawDir, "snapshot.sqlite")
 
-	escaped := strings.ReplaceAll(rawTmp, "'", "''")
-	if _, err := s.writer.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped)); err != nil {
+	if _, err := s.writer.ExecContext(ctx, `VACUUM INTO ?`, rawTmp); err != nil {
 		return 0, fmt.Errorf("sqlite vacuum into: %w", err)
 	}
 
@@ -88,6 +89,9 @@ func (s *Store) BackupZstd(ctx context.Context, dstPath string) (int64, error) {
 		return 0, fmt.Errorf("commit backup file: %w", err)
 	}
 	cleanupZst = false
+	if err := syncDir(dstDir); err != nil {
+		return 0, fmt.Errorf("sync backup dir: %w", err)
+	}
 
 	st, err := os.Stat(dstPath)
 	if err != nil {
@@ -97,8 +101,16 @@ func (s *Store) BackupZstd(ctx context.Context, dstPath string) (int64, error) {
 }
 
 // RestoreZstd decompresses, validates, and atomically installs a zstd SQLite backup at dbPath,
-// removing any stale sibling WAL/SHM/journal files before swapping the database file in place.
+// committing the replacement file before cleaning up stale sibling WAL/SHM/journal sidecars.
 func RestoreZstd(srcPath, dbPath string) error {
+	return restoreZstdWithLimit(srcPath, dbPath, defaultMaxRestoreBytes)
+}
+
+func restoreZstdWithLimit(srcPath, dbPath string, maxBytes int64) error {
+	if maxBytes <= 0 {
+		return errors.New("invalid max restore size")
+	}
+
 	in, err := os.Open(srcPath)
 	if err != nil {
 		return fmt.Errorf("open backup %q: %w", srcPath, err)
@@ -132,9 +144,14 @@ func RestoreZstd(srcPath, dbPath string) error {
 		return fmt.Errorf("chmod temp restore file: %w", err)
 	}
 
-	if _, err := io.Copy(out, dec); err != nil {
+	n, err := io.Copy(out, io.LimitReader(dec, maxBytes+1))
+	if err != nil {
 		_ = out.Close()
 		return fmt.Errorf("decompress backup: %w", err)
+	}
+	if n > maxBytes {
+		_ = out.Close()
+		return fmt.Errorf("decompressed backup exceeds maximum allowed size (%d bytes)", maxBytes)
 	}
 	if err := out.Sync(); err != nil {
 		_ = out.Close()
@@ -148,17 +165,31 @@ func RestoreZstd(srcPath, dbPath string) error {
 		return fmt.Errorf("validate restored sqlite db: %w", err)
 	}
 
+	// Commit the new DB file before removing stale sidecars so a failed rename
+	// can never destroy uncheckpointed live WAL data.
+	if err := os.Rename(tmpPath, dbPath); err != nil {
+		return fmt.Errorf("commit restored db: %w", err)
+	}
+	cleanupTmp = false
+
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 		if err := os.Remove(dbPath + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove stale sqlite sidecar %s: %w", suffix, err)
 		}
 	}
-
-	if err := os.Rename(tmpPath, dbPath); err != nil {
-		return fmt.Errorf("commit restored db: %w", err)
+	if err := syncDir(dbDir); err != nil {
+		return fmt.Errorf("sync db dir: %w", err)
 	}
-	cleanupTmp = false
 	return nil
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
 }
 
 func verifySQLiteFile(path string) error {
@@ -176,7 +207,8 @@ func verifySQLiteFile(path string) error {
 		return errors.New("invalid sqlite file header")
 	}
 
-	dsn, err := buildSQLiteDSN(path, "mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(5000)")
+	// immutable=1 allows WAL-flagged backups to verify read-only without creating -wal/-shm sidecars.
+	dsn, err := buildSQLiteDSN(path, "mode=ro&immutable=1&_query_only=ON&_busy_timeout=5000")
 	if err != nil {
 		return err
 	}
@@ -186,9 +218,9 @@ func verifySQLiteFile(path string) error {
 	}
 	defer func() { _ = db.Close() }()
 
-	rows, err := db.Query(`PRAGMA quick_check`)
+	rows, err := db.Query(`PRAGMA integrity_check`)
 	if err != nil {
-		return fmt.Errorf("pragma quick_check: %w", err)
+		return fmt.Errorf("pragma integrity_check: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -204,7 +236,12 @@ func verifySQLiteFile(path string) error {
 		return err
 	}
 	if len(results) != 1 || results[0] != "ok" {
-		return fmt.Errorf("sqlite quick_check failed: %s", strings.Join(results, "; "))
+		return fmt.Errorf("sqlite integrity_check failed: %s", strings.Join(results, "; "))
+	}
+
+	var migrationsTable string
+	if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'`).Scan(&migrationsTable); err != nil {
+		return fmt.Errorf("missing schema_migrations table: %w", err)
 	}
 	return nil
 }

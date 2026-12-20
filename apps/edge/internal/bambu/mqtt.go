@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +48,7 @@ type Client struct {
 
 	mu            sync.Mutex
 	state         protocol.PrinterState
+	hasState      bool
 	lastEmit      time.Time
 	lastGCode     string
 	lastLayer     int
@@ -84,6 +87,25 @@ func (c *Client) Topic() (string, error) {
 		return "", fmt.Errorf("invalid printer serial: %w", err)
 	}
 	return fmt.Sprintf("device/%s/report", c.cfg.Serial), nil
+}
+
+// Snapshot returns the latest known read-only Bambu printer state and whether any
+// state has been received or initialized.
+func (c *Client) Snapshot() (protocol.PrinterState, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.hasState {
+		return protocol.PrinterState{}, false
+	}
+	return c.state, true
+}
+
+func formatBrokerURL(host string, port int) string {
+	h := strings.TrimSpace(host)
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	return "ssl://" + net.JoinHostPort(h, strconv.Itoa(port))
 }
 
 // Run connects to the local A1 mini broker and streams merged printer state until ctx is cancelled.
@@ -128,7 +150,7 @@ func (c *Client) Run(ctx context.Context) {
 	}
 
 	opts := mqtt.NewClientOptions().
-		AddBroker(fmt.Sprintf("ssl://%s:%d", c.cfg.Host, c.cfg.Port)).
+		AddBroker(formatBrokerURL(c.cfg.Host, c.cfg.Port)).
 		SetUsername("bblp").
 		SetPassword(c.cfg.AccessCode).
 		SetClientID(fmt.Sprintf("a1cam-edge-%d", time.Now().UnixNano()%100000)).
@@ -215,6 +237,7 @@ func (c *Client) handleConnectionLost(err error, now time.Time) {
 		Connected: false,
 		UpdatedAt: now.UTC(),
 	}
+	c.hasState = true
 	c.lastEmit = time.Time{}
 	c.lastGCode = ""
 	c.lastLayer = 0
@@ -239,6 +262,7 @@ func (c *Client) HandleReportBytes(payload []byte, now time.Time) bool {
 	c.mu.Lock()
 	prevConnected := c.state.Connected
 	c.state.ApplyDelta(*env.Print, now)
+	c.hasState = true
 	reconnected := (!prevConnected && c.state.Connected) || (!c.lastConnected && c.state.Connected)
 	important := reconnected ||
 		c.state.GCodeState != c.lastGCode ||

@@ -66,17 +66,17 @@ func run() error {
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	workerCtx, cancelWorkers := context.WithCancel(context.Background())
-	defer cancelWorkers()
+	loopCtx, cancelLoops := context.WithCancel(context.Background())
+	defer cancelLoops()
 
-	st, err := store.Open(workerCtx, dbPath)
+	st, err := store.Open(loopCtx, dbPath)
 	if err != nil {
 		logger.Error("failed to open sqlite store", "error", err)
 		return err
 	}
 	defer func() { _ = st.Close() }()
 
-	if err := bootstrapAdmin(workerCtx, st, cfg, logger); err != nil {
+	if err := bootstrapAdmin(loopCtx, st, cfg, logger); err != nil {
 		logger.Error("admin bootstrap failed", "error", err)
 		return err
 	}
@@ -112,55 +112,56 @@ func run() error {
 			mediaMgr.HandleFrameResult(requestID, res)
 		},
 		OnPrintEvent: func(ev hub.PrintEvent) {
-			mediaMgr.HandlePrintEvent(workerCtx, ev)
+			workCtx := mediaMgr.WorkContext()
+			mediaMgr.HandlePrintEvent(workCtx, ev)
 			switch ev.Kind {
 			case hub.PrintStarted:
-				_, _ = alertEng.FireRule(workerCtx, ev.Camera.ID, protocol.AlertRulePrintStarted, "print_started:"+ev.Camera.ID,
+				_, _ = alertEng.FireRuleAsync(workCtx, ev.Camera.ID, protocol.AlertRulePrintStarted, "print_started:"+ev.Camera.ID,
 					formatPrintMessage(ev.Camera.Name, "started printing", ev.State.SubtaskName))
 			case hub.PrintFinished:
-				_, _ = alertEng.FireRule(workerCtx, ev.Camera.ID, protocol.AlertRulePrintFinished, "print_finished:"+ev.Camera.ID,
+				_, _ = alertEng.FireRuleAsync(workCtx, ev.Camera.ID, protocol.AlertRulePrintFinished, "print_finished:"+ev.Camera.ID,
 					formatPrintMessage(ev.Camera.Name, "finished printing", ev.State.SubtaskName))
 			case hub.PrintFailed:
-				_, _ = alertEng.FireRule(workerCtx, ev.Camera.ID, protocol.AlertRulePrintFailed, "print_failed:"+ev.Camera.ID,
+				_, _ = alertEng.FireRuleAsync(workCtx, ev.Camera.ID, protocol.AlertRulePrintFailed, "print_failed:"+ev.Camera.ID,
 					formatPrintFailedMessage(ev.Camera.Name, ev.State.SubtaskName))
 			}
 		},
 		OnTelemetry: func(cam store.Camera, tel protocol.PiTelemetry) {
+			workCtx := mediaMgr.WorkContext()
 			overheatThreshold := 72.0
 			overheatEnabled := true
-			if rule, rErr := alertEng.GetRule(workerCtx, protocol.AlertRulePiOverheat); rErr == nil {
+			if rule, rErr := alertEng.GetRule(workCtx, protocol.AlertRulePiOverheat); rErr == nil {
 				overheatEnabled = rule.Enabled
 				if rule.ThresholdValue != nil {
 					overheatThreshold = *rule.ThresholdValue
 				}
 			}
 			if overheatEnabled && tel.CPUTempC >= overheatThreshold {
-				_, _ = alertEng.FireRule(workerCtx, cam.ID, protocol.AlertRulePiOverheat, "overheat:"+cam.ID,
+				_, _ = alertEng.FireRuleAsync(workCtx, cam.ID, protocol.AlertRulePiOverheat, "overheat:"+cam.ID,
 					fmt.Sprintf("%s Pi Zero 2 W CPU temperature high: %.1f°C", cam.Name, tel.CPUTempC))
 			}
 			if tel.UnderVoltage || tel.ThrottledNow {
-				_, _ = alertEng.FireRule(workerCtx, cam.ID, protocol.AlertRulePiThrottled, "throttled:"+cam.ID,
+				_, _ = alertEng.FireRuleAsync(workCtx, cam.ID, protocol.AlertRulePiThrottled, "throttled:"+cam.ID,
 					fmt.Sprintf("%s Pi Zero 2 W throttling detected (flags=0x%x)", cam.Name, tel.ThrottledFlags))
 			}
 		},
 		OnOnlineChange: func(cam store.Camera, online bool) {
+			workCtx := mediaMgr.WorkContext()
 			if online {
-				_, _ = alertEng.FireRule(workerCtx, cam.ID, protocol.AlertRuleCameraOnline, "online:"+cam.ID,
+				_, _ = alertEng.FireRuleAsync(workCtx, cam.ID, protocol.AlertRuleCameraOnline, "online:"+cam.ID,
 					fmt.Sprintf("%s is back online", cam.Name))
 			} else {
-				_, _ = alertEng.FireRule(workerCtx, cam.ID, protocol.AlertRuleCameraOffline, "offline:"+cam.ID,
+				_, _ = alertEng.FireRuleAsync(workCtx, cam.ID, protocol.AlertRuleCameraOffline, "offline:"+cam.ID,
 					fmt.Sprintf("%s went offline", cam.Name))
 			}
 		},
 	})
 
-	// Background workers decoupled from immediate signal cancellation.
-	go h.RunMaintenance(workerCtx)
-	go mediaMgr.RunStagingWatcher(workerCtx)
-	go runSessionPruner(workerCtx, st)
-	if cfg.BackupEnabled {
-		go runDailyBackupLoop(workerCtx, mediaMgr, logger)
-	}
+	// Background scheduling loops stop immediately on shutdown while in-flight work drains separately.
+	go h.RunMaintenance(loopCtx)
+	go mediaMgr.RunStagingWatcher(loopCtx)
+	go runSessionPruner(loopCtx, st)
+	go runDailyMaintenanceLoop(loopCtx, cfg.BackupEnabled, mediaMgr, st, logger)
 
 	api := httpapi.NewServer(httpapi.Dependencies{
 		Version:    version,
@@ -203,20 +204,42 @@ func run() error {
 	<-sigCtx.Done()
 	logger.Info("shutting down a1cam-backend")
 
+	// 1. Stop scheduling new periodic background work immediately.
+	cancelLoops()
+
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
 	var shutdownErrs []error
+
+	// 2. Drain active HTTP requests.
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		logger.Error("http server graceful shutdown failed", "error", err)
 		shutdownErrs = append(shutdownErrs, err)
 	}
 
-	h.Close()
-	cancelWorkers()
+	// 3. Close hub timers, edge/browser sessions, and hook queues bounded by shutdownCtx.
+	hubDone := make(chan struct{})
+	go func() {
+		h.Close()
+		close(hubDone)
+	}()
+	select {
+	case <-hubDone:
+	case <-shutdownCtx.Done():
+		logger.Error("hub graceful close timed out", "error", shutdownCtx.Err())
+		shutdownErrs = append(shutdownErrs, fmt.Errorf("hub close: %w", shutdownCtx.Err()))
+	}
 
+	// 4. Drain in-flight uploads, ffmpeg timelapse assemblies, backups, and quota pruning.
 	if err := mediaMgr.Shutdown(shutdownCtx); err != nil {
 		logger.Error("media manager graceful drain failed", "error", err)
+		shutdownErrs = append(shutdownErrs, err)
+	}
+
+	// 5. Drain in-flight asynchronous alert webhook deliveries.
+	if err := alertEng.Shutdown(shutdownCtx); err != nil {
+		logger.Error("alert engine graceful drain failed", "error", err)
 		shutdownErrs = append(shutdownErrs, err)
 	}
 
@@ -296,7 +319,9 @@ func runSessionPruner(ctx context.Context, st *store.Store) {
 	}
 }
 
-func runDailyBackupLoop(ctx context.Context, mgr *media.Manager, logger *slog.Logger) {
+const alertEventRetention = 30 * 24 * time.Hour
+
+func runDailyMaintenanceLoop(ctx context.Context, backupEnabled bool, mgr *media.Manager, st *store.Store, logger *slog.Logger) {
 	ticker := time.NewTicker(24 * time.Hour)
 	defer ticker.Stop()
 	for {
@@ -304,8 +329,16 @@ func runDailyBackupLoop(ctx context.Context, mgr *media.Manager, logger *slog.Lo
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := mgr.RunDailyBackup(ctx); err != nil {
-				logger.Warn("daily sqlite backup failed", "error", err)
+			workCtx := mgr.WorkContext()
+			if pruned, err := st.PruneAlertEvents(workCtx, time.Now().UTC().Add(-alertEventRetention)); err != nil {
+				logger.Warn("prune old alert events failed", "error", err)
+			} else if pruned > 0 {
+				logger.Info("pruned expired alert events", "count", pruned)
+			}
+			if backupEnabled {
+				if err := mgr.RunDailyBackup(workCtx); err != nil {
+					logger.Warn("daily sqlite backup failed", "error", err)
+				}
 			}
 		}
 	}

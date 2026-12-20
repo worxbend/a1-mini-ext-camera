@@ -153,6 +153,68 @@ describe("parseRtcStats", () => {
       packetLossPct: 2,
     });
   });
+
+  it("prefers transport.selectedCandidatePairId, then selected/nominated, over plain succeeded pairs", () => {
+    const withTransport = new Map<string, Record<string, unknown>>([
+      [
+        "cp-stale",
+        {
+          id: "cp-stale",
+          type: "candidate-pair",
+          state: "succeeded",
+          nominated: true,
+          currentRoundTripTime: 0.145,
+        },
+      ],
+      [
+        "t1",
+        {
+          type: "transport",
+          selectedCandidatePairId: "cp-active",
+        },
+      ],
+      [
+        "cp-active",
+        {
+          id: "cp-active",
+          type: "candidate-pair",
+          state: "succeeded",
+          currentRoundTripTime: 0.018,
+        },
+      ],
+    ]);
+    expect(parseRtcStats(withTransport).stats.rttMs).toBe(18);
+
+    const withoutTransport = new Map<string, Record<string, unknown>>([
+      [
+        "cp-succeeded",
+        {
+          type: "candidate-pair",
+          state: "succeeded",
+          currentRoundTripTime: 0.12,
+        },
+      ],
+      [
+        "cp-nominated",
+        {
+          type: "candidate-pair",
+          state: "succeeded",
+          nominated: true,
+          currentRoundTripTime: 0.044,
+        },
+      ],
+      [
+        "cp-selected",
+        {
+          type: "candidate-pair",
+          state: "succeeded",
+          selected: true,
+          currentRoundTripTime: 0.021,
+        },
+      ],
+    ]);
+    expect(parseRtcStats(withoutTransport).stats.rttMs).toBe(21);
+  });
 });
 
 describe("attachStreamPlayer", () => {
@@ -216,6 +278,139 @@ describe("attachStreamPlayer", () => {
       expect.objectContaining({
         method: "DELETE",
         headers: { Authorization: "Bearer tok2" },
+      }),
+    );
+  });
+
+  it("retries WHEP on 404/503 during idle and early live cold wake before falling back to LL-HLS", async () => {
+    let status: StreamStatus = "idle";
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("cold", { status: 404 }))
+      .mockResolvedValueOnce(new Response("warming", { status: 503 }))
+      .mockResolvedValueOnce(
+        new Response("v=0\r\n", {
+          status: 201,
+          headers: { Location: "/whep/cam_a1/session-cold" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const transports: PlaybackTransport[] = [];
+    const video = createVideoMock();
+    const handle = attachStreamPlayer(video, {
+      whepUrl: "/whep/cam_a1/whep",
+      hlsUrl: "/hls/cam_a1/index.m3u8?token=tok1",
+      token: "tok1",
+      getStreamStatus: () => status,
+      onTransport: (t) => transports.push(t),
+      whepRetryDelayMs: 100,
+    });
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(transports).not.toContain("ll-hls");
+
+    // Edge transitions to live early while MediaMTX is still warming up -> retries once more
+    status = "live";
+    await vi.advanceTimersByTimeAsync(150);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(transports).not.toContain("ll-hls");
+
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    FakeRTCPeerConnection.instances.at(-1)!.emitState("connected");
+    expect(transports.at(-1)).toBe("webrtc");
+
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 200 }));
+    handle.stop();
+  });
+
+  it("aborts hung WHEP POST on timeout and on stop()", async () => {
+    const signals: AbortSignal[] = [];
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.signal) signals.push(init.signal);
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const transports: PlaybackTransport[] = [];
+    const video = createVideoMock();
+    const handle = attachStreamPlayer(video, {
+      whepUrl: "/whep/cam_a1/whep",
+      hlsUrl: "/hls/cam_a1/index.m3u8?token=tok1",
+      token: "tok1",
+      onTransport: (t) => transports.push(t),
+      whepRequestTimeoutMs: 500,
+    });
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(false);
+
+    // Timeout aborts the hung WHEP POST and falls back to LL-HLS
+    await vi.advanceTimersByTimeAsync(550);
+    expect(signals[0]!.aborted).toBe(true);
+    expect(transports.at(-1)).toBe("ll-hls");
+    handle.stop();
+
+    // Also verify immediate abort when stop() is called before timeout
+    signals.length = 0;
+    const handle2 = attachStreamPlayer(createVideoMock(), {
+      whepUrl: "/whep/cam_a1/whep",
+      hlsUrl: "/hls/cam_a1/index.m3u8?token=tok1",
+      token: "tok1",
+      onTransport: () => {},
+      whepRequestTimeoutMs: 8000,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(false);
+    handle2.stop();
+    expect(signals[0]!.aborted).toBe(true);
+  });
+
+  it("issues DELETE immediately for late WHEP Location received after stop()", async () => {
+    let resolveWhep!: (res: Response) => void;
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolveWhep = resolve;
+        });
+      }
+      return Promise.resolve(new Response(null, { status: 200 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const handle = attachStreamPlayer(createVideoMock(), {
+      whepUrl: "/whep/cam_a1/whep",
+      hlsUrl: "/hls/cam_a1/index.m3u8?token=tok1",
+      token: "tok-late",
+      onTransport: () => {},
+    });
+
+    await vi.advanceTimersByTimeAsync(0);
+    // Stop player while WHEP POST is still in flight
+    handle.stop();
+
+    // Server responds late with a created WHEP session Location -> player must DELETE it immediately
+    resolveWhep(
+      new Response("v=0\r\n", {
+        status: 201,
+        headers: { Location: "/whep/cam_a1/orphan-session" },
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/whep/cam_a1/orphan-session",
+      expect.objectContaining({
+        method: "DELETE",
+        headers: { Authorization: "Bearer tok-late" },
       }),
     );
   });

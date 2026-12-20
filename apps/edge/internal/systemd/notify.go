@@ -2,6 +2,7 @@ package systemd
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"strconv"
@@ -41,9 +42,17 @@ func Watchdog() error { return Notify("WATCHDOG=1") }
 // Stopping notifies systemd that graceful shutdown has started.
 func Stopping() error { return Notify("STOPPING=1") }
 
-// WatchdogInterval parses $WATCHDOG_USEC and returns the recommended ping interval (half the timeout).
-// Returns 0 when systemd watchdog is disabled.
+// WatchdogInterval parses $WATCHDOG_PID and $WATCHDOG_USEC per sd_watchdog_enabled(3)
+// and returns the recommended ping interval (half the timeout, capped so it never
+// exceeds half of WATCHDOG_USEC). Returns 0 when systemd watchdog is disabled or
+// targeted at another PID.
 func WatchdogInterval() time.Duration {
+	if pidRaw := strings.TrimSpace(os.Getenv("WATCHDOG_PID")); pidRaw != "" {
+		pid, err := strconv.Atoi(pidRaw)
+		if err != nil || pid != os.Getpid() {
+			return 0
+		}
+	}
 	raw := strings.TrimSpace(os.Getenv("WATCHDOG_USEC"))
 	if raw == "" {
 		return 0
@@ -52,9 +61,11 @@ func WatchdogInterval() time.Duration {
 	if err != nil || usec <= 0 {
 		return 0
 	}
-	interval := (time.Duration(usec) * time.Microsecond) / 2
-	if interval < time.Second {
-		return time.Second
+	maxUsec := int64(math.MaxInt64 / time.Microsecond)
+	if usec > maxUsec {
+		usec = maxUsec
 	}
-	return interval
+	half := (time.Duration(usec) * time.Microsecond) / 2
+	const minFloor = 100 * time.Millisecond
+	return min(max(half, minFloor), half)
 }

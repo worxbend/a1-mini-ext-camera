@@ -492,3 +492,202 @@ func TestContextCancellationDuringConnectCallsDisconnect(t *testing.T) {
 		t.Fatalf("expected 0 Publish calls, got %d", fake.publishCalls)
 	}
 }
+
+func TestBrokerURLFormattingIPv6AndTrimmedHost(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		host string
+		port int
+		want string
+	}{
+		{"192.168.1.50", 8883, "ssl://192.168.1.50:8883"},
+		{"  192.168.1.50 \t", 8883, "ssl://192.168.1.50:8883"},
+		{"::1", 8883, "ssl://[::1]:8883"},
+		{" fd00::50 ", 8883, "ssl://[fd00::50]:8883"},
+		{"[::1]", 8883, "ssl://[::1]:8883"},
+		{"printer.lan", 8883, "ssl://printer.lan:8883"},
+	}
+	for _, tc := range cases {
+		if got := formatBrokerURL(tc.host, tc.port); got != tc.want {
+			t.Fatalf("formatBrokerURL(%q, %d) = %q, want %q", tc.host, tc.port, got, tc.want)
+		}
+	}
+
+	// Verify Client.Run wires the formatted IPv6 broker URL into paho ClientOptions.
+	cfg := config.PrinterConfig{
+		Enabled:    true,
+		Host:       "  fd00::50  ",
+		Port:       8883,
+		Serial:     "0309DA000000001",
+		AccessCode: "12345678",
+	}
+	brokerSeen := make(chan string, 1)
+	client := NewClient(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	client.newMQTTClient = func(opts *mqtt.ClientOptions) mqtt.Client {
+		if len(opts.Servers) > 0 {
+			brokerSeen <- opts.Servers[0].String()
+		}
+		return newFakeMQTTClient(opts)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		client.Run(ctx)
+	}()
+
+	select {
+	case got := <-brokerSeen:
+		if got != "ssl://[fd00::50]:8883" {
+			cancel()
+			<-done
+			t.Fatalf("paho broker URL = %q, want ssl://[fd00::50]:8883", got)
+		}
+	case <-time.After(2 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("timed out waiting for MQTT client creation")
+	}
+	cancel()
+	<-done
+}
+
+func TestSnapshotConcurrencyAndLifecycle(t *testing.T) {
+	t.Parallel()
+
+	client := NewClient(config.PrinterConfig{Enabled: true, Serial: "0309DA000000001"}, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	if _, ok := client.Snapshot(); ok {
+		t.Fatal("expected Snapshot() ok == false before any state received")
+	}
+
+	t0 := time.Date(2026, time.December, 20, 4, 0, 0, 0, time.UTC)
+	client.HandleReportBytes([]byte(`{"print":{"gcode_state":"RUNNING","subtask_name":"part.3mf","layer_num":7,"nozzle_temper":215.0}}`), t0)
+
+	snap, ok := client.Snapshot()
+	if !ok || !snap.Connected || snap.SubtaskName != "part.3mf" || snap.LayerNum != 7 {
+		t.Fatalf("unexpected initial Snapshot: ok=%v snap=%+v", ok, snap)
+	}
+
+	// Concurrent reads and writes under -race.
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := range 100 {
+			client.HandleReportBytes([]byte(`{"print":{"nozzle_temper":218.5}}`), t0.Add(time.Duration(i)*10*time.Millisecond))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 20 {
+			client.handleConnectionLost(errors.New("drop"), t0.Add(time.Duration(i)*50*time.Millisecond))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			_, _ = client.Snapshot()
+		}
+	}()
+	wg.Wait()
+
+	// Even after disconnect, Snapshot reports known state (Connected=false, ok=true).
+	client.handleConnectionLost(errors.New("final drop"), t0.Add(10*time.Second))
+	snap, ok = client.Snapshot()
+	if !ok || snap.Connected {
+		t.Fatalf("expected disconnected Snapshot (ok=true, Connected=false), got ok=%v snap=%+v", ok, snap)
+	}
+}
+
+func TestSubscribeErrorTriggersReconnectWithoutPublishing(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.PrinterConfig{
+		Enabled:    true,
+		Host:       "192.168.1.50",
+		Port:       8883,
+		Serial:     "0309DA000000001",
+		AccessCode: "12345678",
+	}
+
+	var fake *fakeMQTTClient
+	subSucceeded := make(chan struct{}, 1)
+
+	client := NewClient(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	client.subscribeTimeout = 200 * time.Millisecond
+	client.connectPollInterval = 10 * time.Millisecond
+	client.reconnectDelay = 20 * time.Millisecond
+	client.newMQTTClient = func(opts *mqtt.ClientOptions) mqtt.Client {
+		fake = newFakeMQTTClient(opts)
+		fake.subscribeHook = func(call int, _ string, _ mqtt.MessageHandler) mqtt.Token {
+			if call == 1 {
+				return newDoneToken(errors.New("suback denied"))
+			}
+			select {
+			case subSucceeded <- struct{}{}:
+			default:
+			}
+			return newDoneToken(nil)
+		}
+		return fake
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		client.Run(ctx)
+	}()
+
+	select {
+	case <-subSucceeded:
+	case <-time.After(2 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("timed out waiting for reconnect after subscribe tok.Error()")
+	}
+
+	cancel()
+	<-done
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.publishCalls != 0 {
+		t.Fatalf("read-only invariant violated: Publish called %d times", fake.publishCalls)
+	}
+	if len(fake.subscribedTopics) < 2 {
+		t.Fatalf("expected >= 2 subscribe attempts after tok.Error(), got %v", fake.subscribedTopics)
+	}
+	if fake.disconnectCalls < 2 {
+		t.Fatalf("expected Disconnect called for reconnect and shutdown, got %d", fake.disconnectCalls)
+	}
+}
+
+func TestBuildTLSConfigWiresCertificatePinVerification(t *testing.T) {
+	t.Parallel()
+
+	rawCert := []byte("bambu-lan-leaf-cert-der")
+	sum := sha256.Sum256(rawCert)
+	pin := hex.EncodeToString(sum[:])
+
+	tlsPinned := buildTLSConfig("  " + strings.ToUpper(pin) + "  ")
+	if tlsPinned.VerifyPeerCertificate == nil {
+		t.Fatal("expected VerifyPeerCertificate callback to be configured")
+	}
+	if err := tlsPinned.VerifyPeerCertificate([][]byte{rawCert}, nil); err != nil {
+		t.Fatalf("expected matching pinned cert to pass VerifyPeerCertificate: %v", err)
+	}
+	if err := tlsPinned.VerifyPeerCertificate([][]byte{[]byte("wrong-cert")}, nil); err == nil {
+		t.Fatal("expected mismatched cert to fail VerifyPeerCertificate")
+	}
+	if err := tlsPinned.VerifyPeerCertificate(nil, nil); err == nil {
+		t.Fatal("expected empty peer certs to fail VerifyPeerCertificate when pinned")
+	}
+
+	tlsUnpinned := buildTLSConfig("")
+	if err := tlsUnpinned.VerifyPeerCertificate([][]byte{[]byte("any-self-signed-cert")}, nil); err != nil {
+		t.Fatalf("expected unpinned TLS config to allow self-signed LAN cert, got %v", err)
+	}
+}

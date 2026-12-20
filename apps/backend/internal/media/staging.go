@@ -18,25 +18,48 @@ import (
 	"github.com/worxbend/a1-mini-ext-camera/pkg/protocol"
 )
 
-// RunStagingWatcher reconciles orphaned timelapses on startup and periodically uploads completed
-// MediaMTX fMP4 segments in <stagingDir>/recordings to MediaStore, deleting staged files immediately.
+// RunStagingWatcher sweeps stale crash temp files on startup, reconciles orphaned timelapses
+// on startup and periodically, and uploads completed MediaMTX fMP4 segments in <stagingDir>/recordings
+// to MediaStore, deleting staged files immediately.
 func (m *Manager) RunStagingWatcher(ctx context.Context) {
-	m.ReconcileOrphanedTimelapses(ctx)
-	m.ScanStagingRecordings(ctx)
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
+	m.sweepStagingTmp()
+	m.reconcileOrphanedTimelapses(ctx, m.workCtx)
+	m.scanStagingRecordings(ctx, m.workCtx)
+
+	scanTicker := time.NewTicker(5 * time.Second)
+	defer scanTicker.Stop()
+	reconcileTicker := time.NewTicker(reconcileOrphanEvery)
+	defer reconcileTicker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			m.ScanStagingRecordings(ctx)
+		case <-scanTicker.C:
+			m.scanStagingRecordings(ctx, m.workCtx)
+		case <-reconcileTicker.C:
+			m.reconcileOrphanedTimelapses(ctx, m.workCtx)
 		}
+	}
+}
+
+func (m *Manager) sweepStagingTmp() {
+	tmpRoot := filepath.Join(m.stagingDir, "tmp")
+	entries, err := os.ReadDir(tmpRoot)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		_ = os.RemoveAll(filepath.Join(tmpRoot, entry.Name()))
 	}
 }
 
 // ScanStagingRecordings scans <stagingDir>/recordings/<streamPath>/*.mp4 and uploads quiescent segments.
 func (m *Manager) ScanStagingRecordings(ctx context.Context) {
+	m.scanStagingRecordings(ctx, ctx)
+}
+
+func (m *Manager) scanStagingRecordings(loopCtx, workCtx context.Context) {
 	recRoot := filepath.Join(m.stagingDir, "recordings")
 	pathDirs, err := os.ReadDir(recRoot)
 	if err != nil {
@@ -45,7 +68,7 @@ func (m *Manager) ScanStagingRecordings(ctx context.Context) {
 	now := time.Now()
 
 	for _, dirEntry := range pathDirs {
-		if ctx.Err() != nil {
+		if loopCtx.Err() != nil {
 			return
 		}
 		if !dirEntry.IsDir() || strings.HasPrefix(dirEntry.Name(), ".") {
@@ -53,7 +76,7 @@ func (m *Manager) ScanStagingRecordings(ctx context.Context) {
 		}
 		streamPath := dirEntry.Name()
 		slug := strings.TrimPrefix(streamPath, "cam_")
-		cam, err := m.store.GetCameraBySlug(ctx, slug)
+		cam, err := m.store.GetCameraBySlug(loopCtx, slug)
 		if err != nil {
 			continue
 		}
@@ -80,7 +103,7 @@ func (m *Manager) ScanStagingRecordings(ctx context.Context) {
 		sort.Strings(mp4s)
 
 		for _, fullPath := range mp4s {
-			if ctx.Err() != nil {
+			if loopCtx.Err() != nil {
 				return
 			}
 			st, err := os.Stat(fullPath)
@@ -98,7 +121,7 @@ func (m *Manager) ScanStagingRecordings(ctx context.Context) {
 				m.releaseUpload(fullPath)
 				return
 			}
-			m.uploadStagedRecording(ctx, cam, fullPath)
+			m.uploadStagedRecording(workCtx, cam, fullPath)
 			m.wg.Done()
 			m.releaseUpload(fullPath)
 		}
@@ -183,10 +206,8 @@ func (m *Manager) uploadStagedRecording(ctx context.Context, cam store.Camera, s
 		CreatedAt:   now,
 	})
 	if err != nil {
-		_ = m.mediaStore.Delete(ctx, objKey)
-		if thumbKey != "" {
-			_ = m.mediaStore.Delete(ctx, thumbKey)
-		}
+		m.rollbackDeleteObject(ctx, objKey)
+		m.rollbackDeleteObject(ctx, thumbKey)
 		return
 	}
 
@@ -237,7 +258,10 @@ func (m *Manager) DeleteCameraMedia(ctx context.Context, cam store.Camera) error
 		}
 	}
 
-	prefix := storage.BuildCameraPrefix(m.keyPrefix, cam.Slug)
+	prefix, err := storage.BuildCameraPrefix(m.keyPrefix, cam.Slug)
+	if err != nil {
+		return fmt.Errorf("build camera storage prefix: %w", err)
+	}
 	unindexed, err := m.mediaStore.List(ctx, prefix)
 	if err != nil {
 		return fmt.Errorf("list camera storage prefix %q: %w", prefix, err)

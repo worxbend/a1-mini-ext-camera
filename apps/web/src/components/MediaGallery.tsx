@@ -1,7 +1,15 @@
 import { createEffect, createMemo, createSignal, untrack } from "solid-js";
 import { For, Show } from "@solidjs/web";
 import { api } from "../lib/api";
-import { displayRotationDeg, type MediaItem, type MediaKind, type MediaKindStat } from "../types/protocol";
+import {
+  displayRotationDeg,
+  type DisplayRotationDeg,
+  type MediaItem,
+  type MediaKind,
+  type MediaKindStat,
+} from "../types/protocol";
+
+const DEFAULT_ROTATED_SCALE = 9 / 16;
 
 function formatBytes(n: number): string {
   if (n >= 1 << 30) return `${(n / (1 << 30)).toFixed(2)} GB`;
@@ -10,15 +18,36 @@ function formatBytes(n: number): string {
   return `${n} B`;
 }
 
-function snapshotRotateClass(item: MediaItem): string {
-  if (item.kind !== "snapshot" && item.content_type.startsWith("video/")) {
-    return "";
+function snapshotRotateDeg(item: MediaItem): DisplayRotationDeg {
+  if (item.content_type.startsWith("video/")) {
+    return 0;
   }
-  const deg = displayRotationDeg(item);
+  return displayRotationDeg(item);
+}
+
+function snapshotRotateClass(item: MediaItem): string {
+  const deg = snapshotRotateDeg(item);
   if (deg === 90) return "rotate-90";
   if (deg === 270) return "-rotate-90";
-  if (deg === 180) return "rotate-180";
   return "";
+}
+
+function snapshotRotateStyle(item: MediaItem): { transform: string } | undefined {
+  const deg = snapshotRotateDeg(item);
+  if (deg === 90 || deg === 270) {
+    return { transform: `scale(${DEFAULT_ROTATED_SCALE.toFixed(4)})` };
+  }
+  return undefined;
+}
+
+function applyRotatedImgScale(img: HTMLImageElement, item: MediaItem): void {
+  const deg = snapshotRotateDeg(item);
+  if (deg !== 90 && deg !== 270) return;
+  const scale =
+    img.naturalWidth > 0 && img.naturalHeight > 0
+      ? Math.min(1, img.naturalHeight / img.naturalWidth)
+      : DEFAULT_ROTATED_SCALE;
+  img.style.transform = `scale(${scale.toFixed(4)})`;
 }
 
 export function MediaGallery(props: {
@@ -61,6 +90,11 @@ export function MediaGallery(props: {
           setUsedBytes(res.used_bytes);
           setQuotaBytes(res.quota_bytes);
           setByKind(res.by_kind ?? {});
+          const cur = untrack(() => selected());
+          if (cur) {
+            const match = res.items.find((it) => it.id === cur.id);
+            setSelected(match ?? null);
+          }
         })
         .catch((err) => {
           if (!stale) {
@@ -71,6 +105,21 @@ export function MediaGallery(props: {
       return () => {
         stale = true;
       };
+    },
+  );
+
+  // Escape dismissal when the lightbox modal is open
+  createEffect(
+    () => Boolean(selected()),
+    (open) => {
+      if (!open) return;
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          setSelected(null);
+        }
+      };
+      window.addEventListener("keydown", onKeyDown);
+      return () => window.removeEventListener("keydown", onKeyDown);
     },
   );
 
@@ -212,7 +261,7 @@ export function MediaGallery(props: {
                 <button
                   type="button"
                   onClick={() => setSelected(item())}
-                  class="relative aspect-video w-full overflow-hidden bg-zinc-950 text-left"
+                  class="relative flex aspect-video w-full items-center justify-center overflow-hidden bg-zinc-950 text-left"
                 >
                   <Show
                     when={item().thumb_key}
@@ -226,7 +275,11 @@ export function MediaGallery(props: {
                       src={`/api/v1/media/${item().id}/thumb`}
                       alt={item().title}
                       loading="lazy"
-                      class={`h-full w-full object-cover transition-transform ${snapshotRotateClass(item())}`}
+                      onLoad={(e) => applyRotatedImgScale(e.currentTarget, item())}
+                      style={snapshotRotateStyle(item())}
+                      class={`h-full w-full transition-transform ${
+                        snapshotRotateDeg(item()) !== 0 ? "object-contain" : "object-cover"
+                      } ${snapshotRotateClass(item())}`}
                     />
                   </Show>
                   <span class="absolute left-2 top-2 rounded bg-zinc-950/80 px-2 py-0.5 text-[10px] font-semibold uppercase text-zinc-200">
@@ -245,7 +298,7 @@ export function MediaGallery(props: {
                       fallback={
                         <div class="flex items-center justify-between gap-2">
                           <p
-                            class="truncate font-medium text-zinc-100 cursor-pointer hover:text-emerald-300"
+                            class="cursor-pointer truncate font-medium text-zinc-100 hover:text-emerald-300"
                             title="Click to rename"
                             onClick={() => beginRename(item())}
                           >
@@ -324,7 +377,16 @@ export function MediaGallery(props: {
 
       <Show when={selected()}>
         {(item) => (
-          <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={item().title}
+            data-testid="media-lightbox"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setSelected(null);
+            }}
+            class="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs"
+          >
             <div class="w-full max-w-4xl overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900 shadow-2xl">
               <div class="flex items-center justify-between border-b border-zinc-800 px-4 py-3 text-xs">
                 <span class="font-semibold text-zinc-100">{item().title}</span>
@@ -336,14 +398,22 @@ export function MediaGallery(props: {
                   Close
                 </button>
               </div>
-              <div class="overflow-hidden bg-black">
+              <div
+                class={`flex items-center justify-center overflow-hidden bg-black ${
+                  snapshotRotateDeg(item()) !== 0 ? "aspect-video max-h-[75vh] w-full" : ""
+                }`}
+              >
                 <Show
                   when={item().content_type.startsWith("video/")}
                   fallback={
                     <img
                       src={`/api/v1/media/${item().id}/file`}
                       alt={item().title}
-                      class={`mx-auto max-h-[75vh] object-contain transition-transform ${snapshotRotateClass(item())}`}
+                      onLoad={(e) => applyRotatedImgScale(e.currentTarget, item())}
+                      style={snapshotRotateStyle(item())}
+                      class={`mx-auto object-contain transition-transform ${
+                        snapshotRotateDeg(item()) !== 0 ? "h-full w-full" : "max-h-[75vh]"
+                      } ${snapshotRotateClass(item())}`}
                     />
                   }
                 >

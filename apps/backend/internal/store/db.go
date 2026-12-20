@@ -22,6 +22,9 @@ var migrationsFS embed.FS
 // ErrNotFound is returned when a requested database entity does not exist.
 var ErrNotFound = errors.New("store: not found")
 
+// ErrConflict is returned when an optimistic concurrency precondition fails (e.g. stale password hash).
+var ErrConflict = errors.New("store: conflict")
+
 // sqliteTimeLayout is a fixed-width 30-character UTC timestamp that sorts monotonically as SQLite TEXT.
 const sqliteTimeLayout = "2006-01-02T15:04:05.000000000Z"
 
@@ -51,7 +54,7 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("create db directory: %w", err)
 	}
 
-	writerDSN, err := buildSQLiteDSN(dbPath, "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)")
+	writerDSN, err := buildSQLiteDSN(dbPath, "_busy_timeout=5000&_journal_mode=WAL&_foreign_keys=ON&_synchronous=NORMAL&_txlock=immediate")
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +76,7 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, err
 	}
 
-	readerDSN, err := buildSQLiteDSN(dbPath, "_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=query_only(ON)")
+	readerDSN, err := buildSQLiteDSN(dbPath, "_busy_timeout=5000&_foreign_keys=ON&_query_only=ON")
 	if err != nil {
 		_ = s.Close()
 		return nil, err

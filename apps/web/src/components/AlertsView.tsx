@@ -1,7 +1,17 @@
 import { createEffect, createMemo, createSignal } from "solid-js";
 import { For, Show } from "@solidjs/web";
 import { api } from "../lib/api";
-import type { AlertChannel, AlertChannelKind, AlertEvent, AlertRule, AlertRuleKey } from "../types/protocol";
+import type {
+  AlertChannel,
+  AlertChannelConfigPatch,
+  AlertChannelKind,
+  AlertEvent,
+  AlertRule,
+  AlertRuleKey,
+  CreateAlertChannelRequest,
+  UpdateAlertChannelRequest,
+  UpdateAlertRuleRequest,
+} from "../types/protocol";
 
 const RULE_META: Record<AlertRuleKey, { label: string; thresholdUnit?: string }> = {
   print_started: { label: "Print Started" },
@@ -30,7 +40,10 @@ function summarizeChannel(ch: AlertChannel): string {
   return parts.join(" · ");
 }
 
-function RuleRow(props: { rule: AlertRule; onSave: (rule: AlertRule, patch: { enabled: boolean; threshold_value?: number; cooldown_sec: number }) => Promise<void> }) {
+function RuleRow(props: {
+  rule: AlertRule;
+  onSave: (rule: AlertRule, patch: UpdateAlertRuleRequest) => Promise<void>;
+}) {
   const [enabled, setEnabled] = createSignal(() => props.rule.enabled);
   const [threshold, setThreshold] = createSignal(() =>
     props.rule.threshold_value !== undefined && props.rule.threshold_value !== null
@@ -49,7 +62,7 @@ function RuleRow(props: { rule: AlertRule; onSave: (rule: AlertRule, patch: { en
     setSaving(true);
     try {
       const cd = Math.max(0, Math.round(Number(cooldown()) || 0));
-      const patch: { enabled: boolean; threshold_value?: number; cooldown_sec: number } = {
+      const patch: UpdateAlertRuleRequest = {
         enabled: enabled(),
         cooldown_sec: cd,
       };
@@ -125,6 +138,8 @@ export function AlertsView(props: { refreshSignal?: number; onToast: (msg: strin
   const [fieldA, setFieldA] = createSignal("");
   const [fieldB, setFieldB] = createSignal("");
   const [revealSecret, setRevealSecret] = createSignal(false);
+  const [adding, setAdding] = createSignal(false);
+  const [testingIds, setTestingIds] = createSignal<string[]>([]);
   const [tick, setTick] = createSignal(0);
 
   // Inline channel edit state
@@ -132,13 +147,13 @@ export function AlertsView(props: { refreshSignal?: number; onToast: (msg: strin
   const [editName, setEditName] = createSignal("");
   const [editChatOrUrl, setEditChatOrUrl] = createSignal("");
   const [editSecret, setEditSecret] = createSignal("");
+  const [editClearSecret, setEditClearSecret] = createSignal(false);
   const [revealEditSecret, setRevealEditSecret] = createSignal(false);
   const [savingEdit, setSavingEdit] = createSignal(false);
 
-  const loadKey = createMemo(() => `${tick()}|${props.refreshSignal ?? 0}`);
-
+  // Initial load + manual channel mutations reload channels, rules, and events
   createEffect(
-    () => loadKey(),
+    () => tick(),
     () => {
       let stale = false;
       Promise.all([api.listAlertChannels(), api.listAlertRules(), api.listAlertEvents()])
@@ -159,18 +174,58 @@ export function AlertsView(props: { refreshSignal?: number; onToast: (msg: strin
     },
   );
 
+  // Live WS alert refreshes ONLY update alert history so unsaved RuleRow edits stay intact
+  createEffect(
+    () => props.refreshSignal ?? 0,
+    (sig) => {
+      if (sig === 0) return;
+      let stale = false;
+      api
+        .listAlertEvents()
+        .then((e) => {
+          if (!stale) setEvents(e.events);
+        })
+        .catch(() => {});
+      return () => {
+        stale = true;
+      };
+    },
+  );
+
   const handleAdd = async (e: SubmitEvent) => {
     e.preventDefault();
-    let config: Record<string, unknown> = {};
+    if (adding()) return;
+    const trimmedName = name().trim();
+    const trimmedA = fieldA().trim();
+    const trimmedB = fieldB().trim();
+
+    let payload: CreateAlertChannelRequest;
     if (kind() === "telegram") {
-      config = { bot_token: fieldA(), chat_id: fieldB() };
+      payload = {
+        kind: "telegram",
+        name: trimmedName,
+        config: { bot_token: trimmedA, chat_id: trimmedB },
+        enabled: true,
+      };
     } else if (kind() === "discord") {
-      config = { webhook_url: fieldA() };
+      payload = {
+        kind: "discord",
+        name: trimmedName,
+        config: { webhook_url: trimmedA },
+        enabled: true,
+      };
     } else {
-      config = { url: fieldA(), secret: fieldB() };
+      payload = {
+        kind: "webhook",
+        name: trimmedName,
+        config: trimmedB ? { url: trimmedA, secret: trimmedB } : { url: trimmedA },
+        enabled: true,
+      };
     }
+
+    setAdding(true);
     try {
-      await api.createAlertChannel({ kind: kind(), name: name(), config, enabled: true });
+      await api.createAlertChannel(payload);
       setName("");
       setFieldA("");
       setFieldB("");
@@ -179,6 +234,8 @@ export function AlertsView(props: { refreshSignal?: number; onToast: (msg: strin
       props.onToast("Alert channel added");
     } catch (err) {
       props.onToast(err instanceof Error ? err.message : "Failed to create channel");
+    } finally {
+      setAdding(false);
     }
   };
 
@@ -197,6 +254,7 @@ export function AlertsView(props: { refreshSignal?: number; onToast: (msg: strin
     setEditName(ch.name);
     setEditChatOrUrl(ch.kind === "telegram" ? ch.config_summary.chat_id ?? "" : "");
     setEditSecret("");
+    setEditClearSecret(false);
     setRevealEditSecret(false);
   };
 
@@ -205,30 +263,40 @@ export function AlertsView(props: { refreshSignal?: number; onToast: (msg: strin
     setEditName("");
     setEditChatOrUrl("");
     setEditSecret("");
+    setEditClearSecret(false);
     setRevealEditSecret(false);
   };
 
   const saveEditChannel = async (ch: AlertChannel) => {
+    if (savingEdit()) return;
     setSavingEdit(true);
     try {
-      const configPatch: Record<string, unknown> = {};
+      let configPatch: AlertChannelConfigPatch | undefined;
       const secretVal = editSecret().trim();
       const nonSecretVal = editChatOrUrl().trim();
 
       if (ch.kind === "telegram") {
-        if (nonSecretVal) configPatch.chat_id = nonSecretVal;
-        if (secretVal) configPatch.bot_token = secretVal;
+        const patch: { chat_id?: string; bot_token?: string } = {};
+        if (nonSecretVal) patch.chat_id = nonSecretVal;
+        if (secretVal) patch.bot_token = secretVal;
+        if (Object.keys(patch).length > 0) configPatch = patch;
       } else if (ch.kind === "discord") {
-        if (secretVal) configPatch.webhook_url = secretVal;
+        if (secretVal) configPatch = { webhook_url: secretVal };
       } else {
-        if (nonSecretVal) configPatch.url = nonSecretVal;
-        if (secretVal) configPatch.secret = secretVal;
+        const patch: { url?: string; secret?: string; clear_secret?: boolean } = {};
+        if (nonSecretVal) patch.url = nonSecretVal;
+        if (editClearSecret()) {
+          patch.clear_secret = true;
+        } else if (secretVal) {
+          patch.secret = secretVal;
+        }
+        if (Object.keys(patch).length > 0) configPatch = patch;
       }
 
-      const payload: { name?: string; config?: Record<string, unknown> } = {
+      const payload: UpdateAlertChannelRequest = {
         name: editName().trim() || ch.name,
       };
-      if (Object.keys(configPatch).length > 0) {
+      if (configPatch) {
         payload.config = configPatch;
       }
 
@@ -243,12 +311,18 @@ export function AlertsView(props: { refreshSignal?: number; onToast: (msg: strin
     }
   };
 
+  const isTesting = (id: string) => testingIds().includes(id);
+
   const handleTest = async (id: string) => {
+    if (isTesting(id)) return;
+    setTestingIds((prev) => [...prev, id]);
     try {
       await api.testAlertChannel(id);
       props.onToast("Test alert delivered!");
     } catch (err) {
       props.onToast(err instanceof Error ? err.message : "Test delivery failed");
+    } finally {
+      setTestingIds((prev) => prev.filter((item) => item !== id));
     }
   };
 
@@ -264,10 +338,7 @@ export function AlertsView(props: { refreshSignal?: number; onToast: (msg: strin
     }
   };
 
-  const handleSaveRule = async (
-    rule: AlertRule,
-    patch: { enabled: boolean; threshold_value?: number; cooldown_sec: number },
-  ) => {
+  const handleSaveRule = async (rule: AlertRule, patch: UpdateAlertRuleRequest) => {
     try {
       const res = await api.updateAlertRule(rule.rule_key, patch);
       setRules((prev) => prev.map((r) => (r.rule_key === rule.rule_key ? res.rule : r)));
@@ -332,10 +403,11 @@ export function AlertsView(props: { refreshSignal?: number; onToast: (msg: strin
                         </button>
                         <button
                           type="button"
+                          disabled={isTesting(ch().id)}
                           onClick={() => void handleTest(ch().id)}
-                          class="rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700"
+                          class="rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
                         >
-                          Send Test
+                          {isTesting(ch().id) ? "Sending..." : "Send Test"}
                         </button>
                         <button
                           type="button"
@@ -353,6 +425,7 @@ export function AlertsView(props: { refreshSignal?: number; onToast: (msg: strin
                           <label class="block text-zinc-400">Channel Name</label>
                           <input
                             type="text"
+                            aria-label="Edit channel name"
                             value={editName()}
                             onInput={(e) => setEditName(e.currentTarget.value)}
                             class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-zinc-100"
@@ -366,6 +439,7 @@ export function AlertsView(props: { refreshSignal?: number; onToast: (msg: strin
                             </label>
                             <input
                               type="text"
+                              aria-label={ch().kind === "telegram" ? "Edit chat ID" : "Edit webhook URL"}
                               value={editChatOrUrl()}
                               placeholder={ch().kind === "webhook" ? ch().config_summary.webhook_host : ""}
                               onInput={(e) => setEditChatOrUrl(e.currentTarget.value)}
@@ -393,13 +467,30 @@ export function AlertsView(props: { refreshSignal?: number; onToast: (msg: strin
                           </div>
                           <input
                             type={revealEditSecret() ? "text" : "password"}
+                            aria-label="Edit channel secret"
                             autocomplete="off"
+                            disabled={editClearSecret()}
                             placeholder="•••••••• (preserved if empty)"
                             value={editSecret()}
                             onInput={(e) => setEditSecret(e.currentTarget.value)}
-                            class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 font-mono text-zinc-100"
+                            class="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 font-mono text-zinc-100 disabled:opacity-40"
                           />
                         </div>
+
+                        <Show when={ch().kind === "webhook" && ch().config_summary.has_secret}>
+                          <label class="flex items-center gap-2 text-zinc-400">
+                            <input
+                              type="checkbox"
+                              checked={editClearSecret()}
+                              onChange={(e) => {
+                                const checked = e.currentTarget.checked;
+                                setEditClearSecret(checked);
+                                if (checked) setEditSecret("");
+                              }}
+                            />
+                            Clear stored HMAC secret
+                          </label>
+                        </Show>
 
                         <div class="flex justify-end gap-2">
                           <button
@@ -558,9 +649,10 @@ export function AlertsView(props: { refreshSignal?: number; onToast: (msg: strin
 
         <button
           type="submit"
-          class="w-full rounded-lg bg-emerald-500 px-3 py-2 font-semibold text-zinc-950 hover:bg-emerald-400"
+          disabled={adding()}
+          class="w-full rounded-lg bg-emerald-500 px-3 py-2 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
         >
-          Add Channel
+          {adding() ? "Adding..." : "Add Channel"}
         </button>
       </form>
     </div>

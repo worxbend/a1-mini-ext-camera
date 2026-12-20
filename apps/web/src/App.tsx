@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, createStore, onSettled, reconcile } from "solid-js";
 import { For, Show } from "@solidjs/web";
-import { api } from "./lib/api";
+import { ApiError, api, setUnauthorizedHandler } from "./lib/api";
 import { LoginView } from "./components/LoginView";
 import { VideoViewport } from "./components/VideoViewport";
 import { CameraSettingsDrawer } from "./components/CameraSettingsDrawer";
@@ -12,6 +12,20 @@ import type { AuthUser, BackendInfo, BrowserEvent, Camera } from "./types/protoc
 
 type Tab = "live" | "gallery" | "alerts";
 type LiveViewMode = "single" | "grid";
+
+const WS_INITIAL_BACKOFF_MS = 1000;
+const WS_MAX_BACKOFF_MS = 30000;
+
+function normalizeCamera(cam: Camera): Camera {
+  return {
+    ...cam,
+    runtime: {
+      ...cam.runtime,
+      stream_error: cam.runtime.stream_error ?? undefined,
+      active_timelapse: cam.runtime.active_timelapse ?? null,
+    },
+  };
+}
 
 export function App() {
   const [info, setInfo] = createSignal<BackendInfo | null>(null);
@@ -31,6 +45,7 @@ export function App() {
   const [showUserMenu, setShowUserMenu] = createSignal(false);
   const [toast, setToast] = createSignal<string | null>(null);
 
+  let userMenuEl: HTMLDivElement | undefined;
   let toastTimer: number | null = null;
   const pushToast = (msg: string) => {
     setToast(msg);
@@ -41,8 +56,20 @@ export function App() {
     }, 4000);
   };
 
-  // Bootstrap info + existing session cookie and clean up toast timer on unmount
+  const resetToLoggedOut = () => {
+    setShowUserMenu(false);
+    setShowAddModal(false);
+    setShowSettings(false);
+    setShowPasswordModal(false);
+    setUser(null);
+  };
+
+  // Bootstrap info + existing session cookie, wire centralized 401 handler, clean up on unmount
   onSettled(() => {
+    setUnauthorizedHandler(() => {
+      resetToLoggedOut();
+    });
+
     api.getInfo().then(setInfo).catch(() => {});
     api
       .getMe()
@@ -51,12 +78,37 @@ export function App() {
       .finally(() => setAuthChecked(true));
 
     return () => {
+      setUnauthorizedHandler(null);
       if (toastTimer !== null) {
         window.clearTimeout(toastTimer);
         toastTimer = null;
       }
     };
   });
+
+  // Escape & click-outside dismissal for header user menu
+  createEffect(
+    () => showUserMenu(),
+    (open) => {
+      if (!open) return;
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          setShowUserMenu(false);
+        }
+      };
+      const onPointerDown = (e: MouseEvent) => {
+        if (userMenuEl && !userMenuEl.contains(e.target as Node)) {
+          setShowUserMenu(false);
+        }
+      };
+      window.addEventListener("keydown", onKeyDown);
+      document.addEventListener("mousedown", onPointerDown);
+      return () => {
+        window.removeEventListener("keydown", onKeyDown);
+        document.removeEventListener("mousedown", onPointerDown);
+      };
+    },
+  );
 
   const userId = createMemo(() => user()?.id ?? null);
 
@@ -73,21 +125,31 @@ export function App() {
         return;
       }
 
-      api
-        .listCameras()
-        .then((res) => {
-          setCamStore((s) => {
-            reconcile(res.cameras, "id")(s.cameras);
-          });
-          if (res.cameras.length > 0 && !activeCamId()) {
-            setActiveCamId(res.cameras[0].id);
-          }
-        })
-        .catch(() => {});
-
       let closed = false;
       let ws: WebSocket | null = null;
       let retryTimer: number | null = null;
+      let backoffMs = WS_INITIAL_BACKOFF_MS;
+      let shouldResyncOnOpen = false;
+
+      const syncCameras = () => {
+        api
+          .listCameras()
+          .then((res) => {
+            if (closed) return;
+            const normalized = res.cameras.map(normalizeCamera);
+            setCamStore((s) => {
+              reconcile(normalized, "id")(s.cameras);
+            });
+            if (normalized.length > 0 && !normalized.some((c) => c.id === activeCamId())) {
+              setActiveCamId(normalized[0].id);
+            } else if (normalized.length === 0) {
+              setActiveCamId("");
+            }
+          })
+          .catch(() => {});
+      };
+
+      syncCameras();
 
       const handleEvent = (msg: BrowserEvent) => {
         if (msg.type === "alert") {
@@ -118,7 +180,9 @@ export function App() {
             cam.runtime.hello = rt.hello;
             if (rt.telemetry !== undefined) cam.runtime.telemetry = rt.telemetry;
             if (rt.printer !== undefined) cam.runtime.printer = rt.printer;
-            if (rt.active_timelapse !== undefined) cam.runtime.active_timelapse = rt.active_timelapse;
+            if (rt.active_timelapse !== undefined) {
+              cam.runtime.active_timelapse = rt.active_timelapse;
+            }
             cam.runtime.updated_at = rt.updated_at;
           });
         } else if (msg.type === "telemetry" && msg.payload) {
@@ -142,12 +206,50 @@ export function App() {
         }
       };
 
+      const scheduleReconnect = () => {
+        if (closed || retryTimer !== null) return;
+        const delay = backoffMs;
+        backoffMs = Math.min(WS_MAX_BACKOFF_MS, backoffMs * 2);
+        retryTimer = window.setTimeout(() => {
+          retryTimer = null;
+          if (closed) return;
+          api
+            .getMe()
+            .then((res) => {
+              if (closed) return;
+              if (!res.user) {
+                resetToLoggedOut();
+                return;
+              }
+              connectWS();
+            })
+            .catch((err) => {
+              if (closed) return;
+              if (err instanceof ApiError && err.status === 401) {
+                resetToLoggedOut();
+                return;
+              }
+              scheduleReconnect();
+            });
+        }, delay);
+      };
+
       const connectWS = () => {
         if (closed) return;
         const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-        ws = new WebSocket(`${proto}//${window.location.host}/ws/v1/events`);
+        const socket = new WebSocket(`${proto}//${window.location.host}/ws/v1/events`);
+        ws = socket;
 
-        ws.onmessage = (ev) => {
+        socket.onopen = () => {
+          if (closed || ws !== socket) return;
+          backoffMs = WS_INITIAL_BACKOFF_MS;
+          if (shouldResyncOnOpen) {
+            shouldResyncOnOpen = false;
+            syncCameras();
+          }
+        };
+
+        socket.onmessage = (ev) => {
           try {
             const msg = JSON.parse(String(ev.data)) as BrowserEvent;
             handleEvent(msg);
@@ -156,17 +258,20 @@ export function App() {
           }
         };
 
-        ws.onclose = () => {
-          if (!closed) {
-            retryTimer = window.setTimeout(connectWS, 3000);
-          }
+        socket.onclose = () => {
+          if (closed || ws !== socket) return;
+          shouldResyncOnOpen = true;
+          scheduleReconnect();
         };
       };
 
       connectWS();
       return () => {
         closed = true;
-        if (retryTimer !== null) window.clearTimeout(retryTimer);
+        if (retryTimer !== null) {
+          window.clearTimeout(retryTimer);
+          retryTimer = null;
+        }
         ws?.close();
       };
     },
@@ -180,10 +285,11 @@ export function App() {
   );
 
   const updateCameraInStore = (updated: Camera) => {
+    const normalized = normalizeCamera(updated);
     setCamStore((s) => {
-      const idx = s.cameras.findIndex((c) => c.id === updated.id);
+      const idx = s.cameras.findIndex((c) => c.id === normalized.id);
       if (idx >= 0) {
-        reconcile(updated)(s.cameras[idx]);
+        reconcile(normalized)(s.cameras[idx]);
       }
     });
   };
@@ -191,7 +297,7 @@ export function App() {
   const handleLogout = async () => {
     setShowUserMenu(false);
     await api.logout().catch(() => {});
-    setUser(null);
+    resetToLoggedOut();
   };
 
   return (
@@ -282,7 +388,7 @@ export function App() {
                     + Camera
                   </button>
 
-                  <div class="relative">
+                  <div class="relative" ref={userMenuEl}>
                     <button
                       type="button"
                       aria-haspopup="menu"
@@ -400,10 +506,11 @@ export function App() {
                 onClose={() => setShowAddModal(false)}
                 onCreated={(cam) => {
                   setCamStore((s) => {
-                    s.cameras.push(cam);
+                    s.cameras.push(normalizeCamera(cam));
                   });
                   setActiveCamId(cam.id);
                 }}
+                onToast={pushToast}
               />
             </Show>
 

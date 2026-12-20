@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -76,11 +77,13 @@ func (s *Server) handlePatchMedia(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteMedia(w http.ResponseWriter, r *http.Request) {
-	if err := s.deps.Media.DeleteMedia(r.Context(), r.PathValue("id")); errors.Is(err, store.ErrNotFound) {
+	id := r.PathValue("id")
+	if err := s.deps.Media.DeleteMedia(r.Context(), id); errors.Is(err, store.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "media item not found"})
 		return
 	} else if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.deps.Logger.Error("delete media failed", "id", id, "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "delete media failed"})
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -103,16 +106,33 @@ func (s *Server) handleMediaThumb(w http.ResponseWriter, r *http.Request) {
 	s.serveMediaObject(w, r, true)
 }
 
+func writeMediaError(w http.ResponseWriter, r *http.Request, status int, msg string) {
+	if r.Method == http.MethodHead {
+		w.WriteHeader(status)
+		return
+	}
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func setMediaCacheHeaders(w http.ResponseWriter, etag string, lastMod time.Time) {
+	w.Header().Set("ETag", etag)
+	if !lastMod.IsZero() {
+		w.Header().Set("Last-Modified", lastMod.Format(http.TimeFormat))
+	}
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Cache-Control", "private, max-age=300")
+}
+
 // serveMediaObject streams durable media directly from Oracle Object Storage (or LocalStore)
 // via same-origin HTTP Range pass-through, avoiding OCI CORS & PAR API call overhead.
 func (s *Server) serveMediaObject(w http.ResponseWriter, r *http.Request, thumb bool) {
 	item, err := s.deps.Store.GetMediaItem(r.Context(), r.PathValue("id"))
 	if errors.Is(err, store.ErrNotFound) {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "media item not found"})
+		writeMediaError(w, r, http.StatusNotFound, "media item not found")
 		return
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "load media failed"})
+		writeMediaError(w, r, http.StatusInternalServerError, "load media failed")
 		return
 	}
 
@@ -120,7 +140,7 @@ func (s *Server) serveMediaObject(w http.ResponseWriter, r *http.Request, thumb 
 	etag := fmt.Sprintf(`"%s-file"`, item.ID)
 	if thumb {
 		if item.ThumbKey == "" {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "thumbnail not available"})
+			writeMediaError(w, r, http.StatusNotFound, "thumbnail not available")
 			return
 		}
 		key = item.ThumbKey
@@ -128,29 +148,35 @@ func (s *Server) serveMediaObject(w http.ResponseWriter, r *http.Request, thumb 
 	}
 
 	lastMod := item.CreatedAt.UTC().Truncate(time.Second)
-	w.Header().Set("ETag", etag)
-	if !lastMod.IsZero() {
-		w.Header().Set("Last-Modified", lastMod.Format(http.TimeFormat))
-	}
-	w.Header().Set("Accept-Ranges", "bytes")
-	w.Header().Set("Cache-Control", "private, max-age=300")
 
-	// Evaluate If-None-Match before any MediaStore call to avoid OCI API overhead.
-	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
-		w.WriteHeader(http.StatusNotModified)
-		return
+	// Evaluate conditional validators before any MediaStore call to avoid OCI API overhead.
+	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" {
+		if ifNoneMatchMatches(inm, etag) {
+			setMediaCacheHeaders(w, etag, lastMod)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	} else if !lastMod.IsZero() {
+		if imsRaw := strings.TrimSpace(r.Header.Get("If-Modified-Since")); imsRaw != "" {
+			if ims, err := http.ParseTime(imsRaw); err == nil && !lastMod.After(ims.UTC()) {
+				setMediaCacheHeaders(w, etag, lastMod)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
 	}
 
 	if r.Method == http.MethodHead {
 		meta, err := s.deps.MediaStore.Head(r.Context(), key)
 		if errors.Is(err, storage.ErrNotFound) {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "object missing from storage"})
+			writeMediaError(w, r, http.StatusNotFound, "object missing from storage")
 			return
 		}
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "storage head failed"})
+			writeMediaError(w, r, http.StatusBadGateway, "storage head failed")
 			return
 		}
+		setMediaCacheHeaders(w, etag, lastMod)
 		w.Header().Set("Content-Type", meta.ContentType)
 		w.Header().Set("Content-Length", strconv.FormatInt(meta.SizeBytes, 10))
 		setDownloadDisposition(w, r, item.ID, meta.ContentType)
@@ -159,7 +185,7 @@ func (s *Server) serveMediaObject(w http.ResponseWriter, r *http.Request, thumb 
 	}
 
 	var br *storage.ByteRange
-	if rawRange := strings.TrimSpace(r.Header.Get("Range")); rawRange != "" {
+	if rawRange := combinedRangeHeader(r); rawRange != "" {
 		if ifRangeMatches(r.Header.Get("If-Range"), etag, lastMod) {
 			parsed, ignore, ok := parseHTTPRange(rawRange)
 			if !ok {
@@ -174,7 +200,7 @@ func (s *Server) serveMediaObject(w http.ResponseWriter, r *http.Request, thumb 
 
 	stream, err := s.deps.MediaStore.GetRange(r.Context(), key, br)
 	if errors.Is(err, storage.ErrNotFound) {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "object missing from storage"})
+		writeMediaError(w, r, http.StatusNotFound, "object missing from storage")
 		return
 	}
 	if errors.Is(err, storage.ErrRangeNotSatisfiable) {
@@ -182,11 +208,12 @@ func (s *Server) serveMediaObject(w http.ResponseWriter, r *http.Request, thumb 
 		return
 	}
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "storage read failed"})
+		writeMediaError(w, r, http.StatusBadGateway, "storage read failed")
 		return
 	}
 	defer func() { _ = stream.Body.Close() }()
 
+	setMediaCacheHeaders(w, etag, lastMod)
 	w.Header().Set("Content-Type", stream.ContentType)
 	w.Header().Set("Content-Length", strconv.FormatInt(stream.ContentLength, 10))
 	setDownloadDisposition(w, r, item.ID, stream.ContentType)
@@ -200,9 +227,25 @@ func (s *Server) serveMediaObject(w http.ResponseWriter, r *http.Request, thumb 
 	_, _ = io.Copy(w, stream.Body)
 }
 
+func combinedRangeHeader(r *http.Request) string {
+	vals := r.Header.Values("Range")
+	if len(vals) == 0 {
+		return ""
+	}
+	var nonEmpty []string
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			nonEmpty = append(nonEmpty, t)
+		}
+	}
+	return strings.Join(nonEmpty, ",")
+}
+
 func (s *Server) writeRangeNotSatisfiable(w http.ResponseWriter, r *http.Request, key string, item store.MediaItem, thumb bool) {
-	total := item.SizeBytes
-	if thumb || total <= 0 {
+	total := int64(-1)
+	if (!thumb || item.ThumbKey == item.ObjectKey) && item.SizeBytes > 0 {
+		total = item.SizeBytes
+	} else {
 		if meta, err := s.deps.MediaStore.Head(r.Context(), key); err == nil {
 			total = meta.SizeBytes
 		}
@@ -265,7 +308,19 @@ func ifRangeMatches(header, etag string, lastMod time.Time) bool {
 	return false
 }
 
-// parseHTTPRange parses a single HTTP Range header according to RFC 9110.
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// parseHTTPRange parses a single HTTP Range header according to RFC 9110 §14.1.2.
 // Returns (br, ignore, ok):
 //   - ignore == true: unknown unit or multi-range -> caller ignores Range and serves 200 OK
 //   - ok == false: syntactically invalid bytes range -> caller responds 416
@@ -278,7 +333,7 @@ func parseHTTPRange(header string) (*storage.ByteRange, bool, bool) {
 	if !strings.EqualFold(strings.TrimSpace(unit), "bytes") {
 		return nil, true, true
 	}
-	// Multi-range requests fall back to full 200 OK response.
+	// Multi-range requests (including combined multi-header Range) fall back to full 200 OK response.
 	if strings.Contains(spec, ",") {
 		return nil, true, true
 	}
@@ -291,27 +346,38 @@ func parseHTTPRange(header string) (*storage.ByteRange, bool, bool) {
 	endStr = strings.TrimSpace(endStr)
 
 	if startStr == "" {
-		if endStr == "" {
+		if !isASCIIDigits(endStr) {
 			return nil, false, false
 		}
 		suffix, err := strconv.ParseInt(endStr, 10, 64)
-		if err != nil || suffix <= 0 {
+		if errors.Is(err, strconv.ErrRange) {
+			suffix = math.MaxInt64
+		} else if err != nil || suffix <= 0 {
 			return nil, false, false
 		}
 		return &storage.ByteRange{Suffix: suffix}, false, true
 	}
 
+	if !isASCIIDigits(startStr) {
+		return nil, false, false
+	}
 	start, err := strconv.ParseInt(startStr, 10, 64)
 	if err != nil || start < 0 {
 		return nil, false, false
 	}
 	end := int64(-1)
 	if endStr != "" {
-		parsedEnd, err := strconv.ParseInt(endStr, 10, 64)
-		if err != nil || parsedEnd < start {
+		if !isASCIIDigits(endStr) {
 			return nil, false, false
 		}
-		end = parsedEnd
+		parsedEnd, err := strconv.ParseInt(endStr, 10, 64)
+		if errors.Is(err, strconv.ErrRange) {
+			end = -1
+		} else if err != nil || parsedEnd < start {
+			return nil, false, false
+		} else {
+			end = parsedEnd
+		}
 	}
 	return &storage.ByteRange{Start: start, End: end}, false, true
 }

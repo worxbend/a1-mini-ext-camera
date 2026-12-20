@@ -1,0 +1,10 @@
+.git
+**/node_modules
+dist
+apps/web/dist
+apps/web/.vite
+data
+*.db*
+deploy/oci/.env
+deploy/pi/edge.yaml
+.env*

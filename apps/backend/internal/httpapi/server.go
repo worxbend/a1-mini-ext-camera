@@ -1,9 +1,13 @@
 package httpapi
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -42,12 +46,13 @@ type Dependencies struct {
 
 // Server wires all REST, WebSocket, and internal MediaMTX webhook routes.
 type Server struct {
-	deps           Dependencies
-	startedAt      time.Time
-	loginRL        *auth.RateLimiter
-	loginAccountRL *auth.RateLimiter
-	passwordRL     *auth.RateLimiter
-	mux            *http.ServeMux
+	deps              Dependencies
+	startedAt         time.Time
+	loginRL           *auth.RateLimiter
+	loginAccountRL    *auth.RateLimiter
+	passwordRL        *auth.RateLimiter
+	passwordAccountRL *auth.RateLimiter
+	mux               *http.ServeMux
 }
 
 // NewServer constructs the full OCI control-plane HTTP handler.
@@ -56,19 +61,126 @@ func NewServer(deps Dependencies) *Server {
 		deps.Logger = slog.Default()
 	}
 	s := &Server{
-		deps:           deps,
-		startedAt:      time.Now().UTC(),
-		loginRL:        auth.NewRateLimiter(5, 10),
-		loginAccountRL: auth.NewRateLimiter(5, 10),
-		passwordRL:     auth.NewRateLimiter(5, 5),
-		mux:            http.NewServeMux(),
+		deps:              deps,
+		startedAt:         time.Now().UTC(),
+		loginRL:           auth.NewRateLimiter(5, 10),
+		loginAccountRL:    auth.NewRateLimiter(5, 10),
+		passwordRL:        auth.NewRateLimiter(5, 5),
+		passwordAccountRL: auth.NewRateLimiter(5, 5),
+		mux:               http.NewServeMux(),
 	}
 	s.routes()
 	return s
 }
 
+type statusResponseWriter struct {
+	http.ResponseWriter
+	status      int
+	bytes       int64
+	wroteHeader bool
+}
+
+func (w *statusResponseWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.status = code
+		w.wroteHeader = true
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.status = http.StatusOK
+		w.wroteHeader = true
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.bytes += int64(n)
+	return n, err
+}
+
+func (w *statusResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *statusResponseWriter) Flush() {
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
+func (w *statusResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if hj, ok := w.ResponseWriter.(http.Hijacker); ok {
+		return hj.Hijack()
+	}
+	return nil, nil, errors.New("http.Hijacker not supported")
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.mux.ServeHTTP(w, r)
+	start := time.Now()
+	sw := &statusResponseWriter{
+		ResponseWriter: w,
+		status:         http.StatusOK,
+	}
+	s.mux.ServeHTTP(sw, r)
+
+	level := slog.LevelInfo
+	switch {
+	case sw.status >= 500:
+		level = slog.LevelError
+	case sw.status >= 400:
+		level = slog.LevelWarn
+	case sw.status == http.StatusOK && r.URL.Path == "/healthz":
+		level = slog.LevelDebug
+	}
+
+	s.deps.Logger.Log(r.Context(), level, "http request",
+		"method", r.Method,
+		"path", r.URL.Path,
+		"query", sanitizeQuery(r.URL.RawQuery),
+		"status", sw.status,
+		"bytes", sw.bytes,
+		"duration_ms", time.Since(start).Milliseconds(),
+		"client_ip", s.remoteIP(r),
+	)
+}
+
+func sanitizeQuery(rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	parts := strings.Split(rawQuery, "&")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		k, v, hasEq := strings.Cut(part, "=")
+		decodedKey, err := url.QueryUnescape(k)
+		if err != nil {
+			decodedKey = k
+		}
+		if isSensitiveQueryKey(decodedKey) {
+			if hasEq {
+				out = append(out, k+"=REDACTED")
+			} else {
+				out = append(out, k)
+			}
+		} else if hasEq {
+			out = append(out, k+"="+v)
+		} else {
+			out = append(out, k)
+		}
+	}
+	return strings.Join(out, "&")
+}
+
+func isSensitiveQueryKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "token", "jwt", "access_token", "password", "secret", "key", "code":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) routes() {
@@ -120,7 +232,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/alerts/events", s.requireAuth(s.handleListAlertEvents))
 
 	// Realtime WebSockets
-	s.mux.HandleFunc("GET /ws/v1/events", s.requireAuth(s.handleBrowserWS))
+	s.mux.HandleFunc("GET /ws/v1/events", s.csrfGuard(s.requireAuth(s.handleBrowserWS)))
 	s.mux.HandleFunc("GET /agent/v1/ws", s.handleEdgeWS)
 	s.mux.HandleFunc("POST /agent/v1/frames", s.handleEdgeFrameUpload)
 
@@ -161,10 +273,22 @@ func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func (s *Server) isInternalPeer(r *http.Request) bool {
+	addr, _ := parseRemoteAddr(r.RemoteAddr)
+	if !addr.IsValid() {
+		return false
+	}
+	u := addr.Unmap()
+	return u.IsLoopback() || u.IsPrivate() || s.deps.Config.IsTrustedProxy(u)
+}
+
 func (s *Server) handleMediaMTXAuth(w http.ResponseWriter, r *http.Request) {
+	if !s.isInternalPeer(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return
+	}
 	var req protocol.MediaMTXAuthRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid auth payload"})
+	if !decodeJSONBody(w, r, &req, 64<<10, false, false) {
 		return
 	}
 	if s.deps.Tokens == nil || !s.deps.Tokens.ValidateMediaMTX(req) {
@@ -216,6 +340,24 @@ func (s *Server) csrfGuard(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func normalizeOriginHost(scheme, host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return ""
+	}
+	parsedHost, port, err := net.SplitHostPort(h)
+	if err != nil {
+		return h
+	}
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		if strings.Contains(parsedHost, ":") {
+			return "[" + parsedHost + "]"
+		}
+		return parsedHost
+	}
+	return h
+}
+
 func (s *Server) isAllowedOrigin(r *http.Request, rawOrigin string) bool {
 	if strings.EqualFold(rawOrigin, "null") {
 		return false
@@ -228,31 +370,35 @@ func (s *Server) isAllowedOrigin(r *http.Request, rawOrigin string) bool {
 		return false
 	}
 	origScheme := strings.ToLower(u.Scheme)
-	origHost := strings.ToLower(u.Host)
 	if origScheme != "http" && origScheme != "https" {
 		return false
 	}
+	origHost := normalizeOriginHost(origScheme, u.Host)
 
 	if pub := strings.TrimSpace(s.deps.Config.PublicURL); pub != "" {
 		if pu, err := url.Parse(pub); err == nil && pu.Scheme != "" && pu.Host != "" {
-			if strings.EqualFold(pu.Scheme, origScheme) && strings.EqualFold(pu.Host, origHost) {
+			puScheme := strings.ToLower(pu.Scheme)
+			if puScheme == origScheme && normalizeOriginHost(puScheme, pu.Host) == origHost {
 				return true
 			}
 		}
 	}
 
 	effScheme := s.effectiveRequestScheme(r)
-	effHost := strings.ToLower(strings.TrimSpace(r.Host))
+	effHost := normalizeOriginHost(effScheme, r.Host)
 	return effHost != "" && origScheme == effScheme && origHost == effHost
 }
 
 func (s *Server) effectiveRequestScheme(r *http.Request) string {
 	if s.isTrustedProxyRequest(r) {
-		if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
-			first, _, _ := strings.Cut(proto, ",")
-			p := strings.ToLower(strings.TrimSpace(first))
-			if p == "http" || p == "https" {
-				return p
+		vals := r.Header.Values("X-Forwarded-Proto")
+		for i := len(vals) - 1; i >= 0; i-- {
+			parts := strings.Split(vals[i], ",")
+			for j := len(parts) - 1; j >= 0; j-- {
+				p := strings.ToLower(strings.TrimSpace(parts[j]))
+				if p == "http" || p == "https" {
+					return p
+				}
 			}
 		}
 	}
@@ -267,13 +413,49 @@ func currentUser(r *http.Request) store.User {
 	return u
 }
 
-func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) bool {
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64, allowEmpty, disallowUnknown bool) bool {
+	if r.Body == nil {
+		if allowEmpty {
+			return true
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return false
+	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBytes))
+	if disallowUnknown {
+		dec.DisallowUnknownFields()
+	}
 	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+			return false
+		}
+		if allowEmpty && errors.Is(err, io.EOF) {
+			return true
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return false
+	}
+	var extra struct{}
+	if err := dec.Decode(&extra); err != io.EOF {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+			return false
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return false
 	}
 	return true
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) bool {
+	return decodeJSONBody(w, r, dst, maxBytes, false, true)
+}
+
+func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) bool {
+	return decodeJSONBody(w, r, dst, maxBytes, true, true)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

@@ -11,8 +11,9 @@ import (
 	"net/url"
 	"strings"
 	"time"
-	"unicode"
 )
+
+const maxDrainBytes = 64 << 10
 
 // Client talks to MediaMTX's internal-only v3 Control API (:9997) to toggle per-camera recording.
 type Client struct {
@@ -39,11 +40,14 @@ func validateStreamPath(streamPath string) error {
 	if streamPath == "" {
 		return errors.New("mediamtx stream path must not be empty")
 	}
-	if strings.Contains(streamPath, "/") || strings.Contains(streamPath, `\`) || strings.Contains(streamPath, "..") {
+	if streamPath == "." || streamPath == ".." || strings.Contains(streamPath, "..") {
 		return fmt.Errorf("invalid mediamtx stream path %q", streamPath)
 	}
-	for _, r := range streamPath {
-		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+	for i := 0; i < len(streamPath); i++ {
+		c := streamPath[i]
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '_' && c != '.' && c != '-' {
 			return fmt.Errorf("invalid character in mediamtx stream path %q", streamPath)
 		}
 	}
@@ -79,9 +83,15 @@ func (c *Client) SetRecording(ctx context.Context, streamPath string, enabled bo
 			return err
 		}
 		if status == http.StatusBadRequest || status == http.StatusConflict {
-			status, respBody, err = c.do(ctx, http.MethodPatch, patchURL, body)
-			if err != nil {
-				return err
+			origStatus, origBody := status, respBody
+			retryStatus, retryBody, retryErr := c.do(ctx, http.MethodPatch, patchURL, body)
+			if retryErr != nil {
+				return retryErr
+			}
+			if retryStatus == http.StatusNotFound {
+				status, respBody = origStatus, origBody
+			} else {
+				status, respBody = retryStatus, retryBody
 			}
 		}
 	}
@@ -104,7 +114,10 @@ func (c *Client) do(ctx context.Context, method, endpoint string, body []byte) (
 	if err != nil {
 		return 0, nil, fmt.Errorf("call mediamtx api %s: %w", method, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
+		_ = resp.Body.Close()
+	}()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	return resp.StatusCode, respBody, nil
 }

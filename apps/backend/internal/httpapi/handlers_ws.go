@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -15,8 +16,15 @@ import (
 	"github.com/worxbend/a1-mini-ext-camera/pkg/protocol"
 )
 
+const (
+	edgeLastSeenThrottle = 30 * time.Second
+	edgeLastSeenTimeout  = 2 * time.Second
+	maxFrameUploadBytes  = 15 << 20
+)
+
 type wsEdgeSender struct {
 	conn *websocket.Conn
+	ctx  context.Context
 	mu   sync.Mutex
 }
 
@@ -27,7 +35,11 @@ func (w *wsEdgeSender) Send(env protocol.Envelope) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	baseCtx := w.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
 	defer cancel()
 	return w.conn.Write(ctx, websocket.MessageText, b)
 }
@@ -58,26 +70,45 @@ func (s *Server) handleEdgeWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = conn.CloseNow() }()
 
-	sender := &wsEdgeSender{conn: conn}
+	sessCtx, cancelSess := context.WithCancel(r.Context())
+	defer cancelSess()
+
+	sender := &wsEdgeSender{conn: conn, ctx: sessCtx}
 	sessID := s.deps.Hub.RegisterEdge(cam, sender)
+	if sessID == "" {
+		return
+	}
 	defer s.deps.Hub.UnregisterEdge(cam, sessID)
 
-	_ = s.deps.Store.TouchCameraLastSeen(r.Context(), cam.ID, time.Now().UTC())
+	var lastTouched time.Time
+	touchLastSeen := func() {
+		now := time.Now().UTC()
+		if !lastTouched.IsZero() && now.Sub(lastTouched) < edgeLastSeenThrottle {
+			return
+		}
+		tctx, tcancel := context.WithTimeout(sessCtx, edgeLastSeenTimeout)
+		defer tcancel()
+		if err := s.deps.Store.TouchCameraLastSeen(tctx, cam.ID, now); err == nil {
+			lastTouched = now
+		}
+	}
+
+	touchLastSeen()
 	s.deps.Logger.Info("edge agent connected", "camera", cam.Slug, "session", sessID)
 
-	// Periodic ping to detect dead Wi-Fi links promptly.
-	pingDone := make(chan struct{})
+	// Periodic ping to detect dead Wi-Fi links promptly, joined before handler return.
+	var pingWG sync.WaitGroup
+	pingWG.Add(1)
 	go func() {
+		defer pingWG.Done()
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-pingDone:
-				return
-			case <-r.Context().Done():
+			case <-sessCtx.Done():
 				return
 			case <-ticker.C:
-				pctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+				pctx, cancel := context.WithTimeout(sessCtx, 5*time.Second)
 				err := conn.Ping(pctx)
 				cancel()
 				if err != nil {
@@ -87,10 +118,13 @@ func (s *Server) handleEdgeWS(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
-	defer close(pingDone)
+	defer func() {
+		cancelSess()
+		pingWG.Wait()
+	}()
 
 	for {
-		_, data, err := conn.Read(r.Context())
+		_, data, err := conn.Read(sessCtx)
 		if err != nil {
 			s.deps.Logger.Info("edge agent disconnected", "camera", cam.Slug, "error", err)
 			return
@@ -99,7 +133,7 @@ func (s *Server) handleEdgeWS(w http.ResponseWriter, r *http.Request) {
 		if err := json.Unmarshal(data, &env); err != nil {
 			continue
 		}
-		_ = s.deps.Store.TouchCameraLastSeen(r.Context(), cam.ID, time.Now().UTC())
+		touchLastSeen()
 		s.deps.Hub.HandleEdgeEnvelope(cam.ID, sessID, env)
 	}
 }
@@ -113,39 +147,43 @@ func (s *Server) handleEdgeFrameUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	jpegBytes, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 15<<20))
-	if err != nil || len(jpegBytes) == 0 {
+	jpegBytes, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxFrameUploadBytes))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "frame body too large"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid frame body"})
+		return
+	}
+	if len(jpegBytes) == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid frame body"})
 		return
 	}
 
 	item, err := s.deps.Media.HandleUploadedFrame(r.Context(), uploadToken, tok, jpegBytes)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.deps.Logger.Error("handle uploaded frame failed", "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "frame upload failed"})
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"status": "uploaded", "item_id": item.ID})
 }
 
 // handleBrowserWS streams live camera statuses, telemetry, printer HUD state, and alerts to authenticated browsers.
+// Route is guarded by csrfGuard (enforcing Sec-Fetch-Site and scheme+host against PublicURL/r.Host) + requireAuth.
 func (s *Server) handleBrowserWS(w http.ResponseWriter, r *http.Request) {
-	conn, err := websocket.Accept(w, r, nil)
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+	})
 	if err != nil {
 		return
 	}
 	defer func() { _ = conn.CloseNow() }()
 
-	// Drain client frames so close/ping frames are handled properly.
-	readCtx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	go func() {
-		defer cancel()
-		for {
-			if _, _, err := conn.Read(readCtx); err != nil {
-				return
-			}
-		}
-	}()
+	// Drain control frames cleanly and cancel readCtx when client disconnects.
+	readCtx := conn.CloseRead(r.Context())
 
 	// Subscribe BEFORE sending initial camera_status snapshots so no live transitions are missed.
 	eventsCh, unsub := s.deps.Hub.SubscribeBrowser()

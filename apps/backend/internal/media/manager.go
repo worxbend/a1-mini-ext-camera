@@ -2,6 +2,7 @@ package media
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/url"
 	"os"
@@ -17,7 +18,11 @@ import (
 	"github.com/worxbend/a1-mini-ext-camera/apps/backend/internal/store"
 )
 
-const defaultBackupKeepDays = 14
+const (
+	defaultBackupKeepDays  = 14
+	rollbackDeleteTimeout  = 10 * time.Second
+	reconcileOrphanEvery   = 5 * time.Minute
+)
 
 // Manager coordinates snapshots, MediaMTX staged clip uploads, hybrid/manual timelapses,
 // Oracle Object Storage FIFO quota enforcement, and optional daily SQLite backups.
@@ -37,6 +42,9 @@ type Manager struct {
 	backupKeepDays   int
 	intervalTickUnit time.Duration
 	logger           *slog.Logger
+
+	workCtx    context.Context
+	workCancel context.CancelFunc
 
 	mu             sync.Mutex
 	activeJobs     map[string]*timelapseJob // cameraID -> active timelapse job
@@ -85,6 +93,7 @@ func NewManager(opts Options) *Manager {
 	if quota <= 0 {
 		quota = 18 * (1 << 30)
 	}
+	workCtx, workCancel := context.WithCancel(context.Background())
 	return &Manager{
 		store:            opts.Store,
 		mediaStore:       opts.MediaStore,
@@ -101,6 +110,8 @@ func NewManager(opts Options) *Manager {
 		backupKeepDays:   opts.BackupKeepDays,
 		intervalTickUnit: time.Second,
 		logger:           opts.Logger,
+		workCtx:          workCtx,
+		workCancel:       workCancel,
 		activeJobs:       make(map[string]*timelapseJob),
 		pendingByToken:   make(map[string]*pendingSnap),
 		pendingByReqID:   make(map[string]*pendingSnap),
@@ -110,6 +121,10 @@ func NewManager(opts Options) *Manager {
 
 // QuotaBytes returns the configured maximum tracked bytes in MediaStore.
 func (m *Manager) QuotaBytes() int64 { return m.quotaBytes }
+
+// WorkContext returns the drain-aware context for in-flight background work.
+// It stays live during Shutdown drain and is only canceled when Shutdown completes or times out.
+func (m *Manager) WorkContext() context.Context { return m.workCtx }
 
 // Shutdown cancels interval timelapse tickers and drains all in-flight background uploads,
 // ffmpeg assemblies, backups, and quota enforcement until completion or ctx expiry.
@@ -131,8 +146,11 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 
 	select {
 	case <-done:
+		m.workCancel()
 		return nil
 	case <-ctx.Done():
+		m.workCancel()
+		<-done
 		return ctx.Err()
 	}
 }
@@ -181,4 +199,15 @@ func (m *Manager) releaseUpload(path string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.uploadingFiles, path)
+}
+
+func (m *Manager) rollbackDeleteObject(ctx context.Context, key string) {
+	if key == "" {
+		return
+	}
+	delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackDeleteTimeout)
+	defer cancel()
+	if err := m.mediaStore.Delete(delCtx, key); err != nil && !errors.Is(err, storage.ErrNotFound) {
+		m.logger.Error("rollback delete of untracked media object failed", "key", key, "error", err)
+	}
 }

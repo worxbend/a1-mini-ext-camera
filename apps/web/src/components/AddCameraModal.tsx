@@ -1,21 +1,63 @@
-import { createSignal } from "solid-js";
+import { createSignal, onSettled } from "solid-js";
 import { Show } from "@solidjs/web";
 import { api } from "../lib/api";
 import type { Camera } from "../types/protocol";
 
-export function AddCameraModal(props: { onClose: () => void; onCreated: (cam: Camera) => void }) {
+async function copyTextWithFallback(text: string): Promise<boolean> {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback for non-secure or restricted contexts
+    }
+  }
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  textarea.style.pointerEvents = "none";
+  document.body.appendChild(textarea);
+  textarea.focus();
+  textarea.select();
+  try {
+    return typeof document.execCommand === "function" && document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    textarea.remove();
+  }
+}
+
+export function AddCameraModal(props: {
+  onClose: () => void;
+  onCreated: (cam: Camera) => void;
+  onToast?: (msg: string) => void;
+}) {
   const [name, setName] = createSignal("A1 Mini Bed");
   const [slug, setSlug] = createSignal("a1-mini");
   const [error, setError] = createSignal<string | null>(null);
   const [busy, setBusy] = createSignal(false);
+  const [copied, setCopied] = createSignal(false);
   const [enrolled, setEnrolled] = createSignal<{ token: string; edge_yaml: string } | null>(null);
+
+  onSettled(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        props.onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
 
   const handleSubmit = async (e: SubmitEvent) => {
     e.preventDefault();
     setError(null);
     setBusy(true);
     try {
-      const res = await api.createCamera(name(), slug());
+      const res = await api.createCamera(name().trim(), slug().trim());
       props.onCreated(res.camera);
       setEnrolled({ token: res.token, edge_yaml: res.edge_yaml });
     } catch (err) {
@@ -25,11 +67,31 @@ export function AddCameraModal(props: { onClose: () => void; onCreated: (cam: Ca
     }
   };
 
+  const handleCopy = async (text: string) => {
+    const ok = await copyTextWithFallback(text);
+    if (ok) {
+      setCopied(true);
+      props.onToast?.("Copied edge.yaml snippet to clipboard");
+    } else {
+      props.onToast?.("Copy failed — select and copy the snippet manually");
+    }
+  };
+
   return (
-    <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="add-camera-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) props.onClose();
+      }}
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
+    >
       <div class="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl">
         <div class="flex items-center justify-between">
-          <h2 class="text-sm font-semibold text-zinc-100">Enroll Pi Zero 2 W Camera</h2>
+          <h2 id="add-camera-title" class="text-sm font-semibold text-zinc-100">
+            Enroll Pi Zero 2 W Camera
+          </h2>
           <button
             type="button"
             onClick={props.onClose}
@@ -87,10 +149,10 @@ export function AddCameraModal(props: { onClose: () => void; onCreated: (cam: Ca
               <div class="flex gap-2">
                 <button
                   type="button"
-                  onClick={() => navigator.clipboard.writeText(data().edge_yaml)}
+                  onClick={() => void handleCopy(data().edge_yaml)}
                   class="flex-1 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-2 font-medium text-zinc-100 hover:bg-zinc-700"
                 >
-                  Copy edge.yaml Snippet
+                  {copied() ? "Copied edge.yaml Snippet" : "Copy edge.yaml Snippet"}
                 </button>
                 <button
                   type="button"
