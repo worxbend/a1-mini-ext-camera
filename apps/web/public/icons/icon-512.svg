@@ -1,8 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
-  <rect width="512" height="512" rx="108" fill="#09090b"/>
-  <rect x="52" y="52" width="408" height="408" rx="76" fill="#18181b" stroke="#27272a" stroke-width="10"/>
-  <circle cx="256" cy="256" r="124" fill="#09090b" stroke="#3f3f46" stroke-width="16"/>
-  <circle cx="256" cy="256" r="64" fill="#18181b" stroke="#34d399" stroke-width="14"/>
-  <circle cx="256" cy="256" r="22" fill="#34d399"/>
-  <circle cx="384" cy="128" r="22" fill="#34d399"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" fill="none" viewBox="0 0 512 512"><rect width="512" height="512" fill="#09090b" rx="108"/><rect width="408" height="408" x="52" y="52" fill="#18181b" stroke="#27272a" stroke-width="10" rx="76"/><circle cx="256" cy="256" r="124" fill="#09090b" stroke="#3f3f46" stroke-width="16"/><circle cx="256" cy="256" r="64" fill="#18181b" stroke="#34d399" stroke-width="14"/><circle cx="256" cy="256" r="22" fill="#34d399"/><circle cx="384" cy="128" r="22" fill="#34d399"/></svg>
